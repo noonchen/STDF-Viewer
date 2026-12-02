@@ -249,11 +249,13 @@ class GraphicViewWithMenu(pg.GraphicsView):
         export = self.sceneObj.contextMenu[0]
         if export not in self.menu.actions() and len(self.view_list) > 0:
             # export dialog is usually triggered from a viewbox
-            # but in our case, menu is shown in GraphicView, 
+            # but in our case, menu is shown in GraphicView,
             # we don't have a MouseClickEvent that contains a viewbox
-            # As a workaround, manually assign a viewbox to `contextMenuItem`
-            # ao that the export dialog have somethings to display
-            setattr(self.sceneObj, "contextMenuItem", self.view_list[0])
+            # As a workaround, manually assign the central widget to
+            # `contextMenuItem`: the export dialog resolves it to
+            # "Entire Scene" (the whole chart incl. the title) instead
+            # of a single plot area
+            setattr(self.sceneObj, "contextMenuItem", self.centralWidget)
             self.menu.addSeparator()
             self.menu.addAction(export)
         self.menu.popup(ev.screenPos().toPoint())
@@ -749,6 +751,7 @@ class TrendChart(GraphicViewWithMenu):
         self.y_max = np.nan
         self.validData = False
         self.fileNames = []
+        self.titleLabel = None
         
     def setFileNames(self, names: list):
         self.fileNames = names
@@ -758,6 +761,42 @@ class TrendChart(GraphicViewWithMenu):
         file_text.setSecondText(self.fileNames[fid] if fid < len(self.fileNames) else "")
         file_text.setParentItem(parent)
         file_text.anchor(itemPos=(1, 1), parentPos=(1, 1), offset=(-10, -10))
+        
+    def _fitTitle(self):
+        # the title label reserves its full text width as the layout's
+        # minimum width, so a long test name overflows the view and gets
+        # clipped; wrap the title to the view width, and shrink the font
+        # (down to a floor) if a single unbreakable word still overflows
+        # (getattr: resizeEvent fires from setCentralWidget during
+        # __init__, before titleLabel is assigned)
+        label = getattr(self, "titleLabel", None)
+        if label is None:
+            return
+        available = self.width() - 20
+        if available <= 0:
+            return
+        label.setText(label.text, size="20pt")
+        label.item.setTextWidth(available)
+        label.updateMin()
+        pt = 20
+        while pt > 8 and label.itemRect().width() > available:
+            pt -= 1
+            label.setText(label.text, size=f"{pt}pt")
+            label.item.setTextWidth(available)
+            label.updateMin()
+        # the view sized the layout to the title's (unwrapped) minimum
+        # width; now that the title fits, re-apply the viewport size so
+        # the layout shrinks back and the title cell is inside the view
+        if self.centralWidget is not None and self.centralWidget.width() > self.width():
+            self.setRange(self.range, padding=0, disableAutoPixel=False)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._fitTitle()
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self._fitTitle()
         
     def setData(self, dataDict: dict):
         '''
@@ -810,7 +849,7 @@ class TrendChart(GraphicViewWithMenu):
         plottedFids = [fid for fid in sorted(self.testInfo.keys())
                        if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
         # add title
-        self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
+        self.titleLabel = self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
                                  rowspan=1, colspan=max(len(plottedFids), 1),
                                  size="20pt")
         # create same number of viewboxes as file counts
@@ -991,7 +1030,7 @@ class HistoChart(TrendChart):
         plottedFids = [fid for fid in sorted(self.testInfo.keys())
                        if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
         # add title
-        self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
+        self.titleLabel = self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
                                  rowspan=1, colspan=1 if isVertical else max(len(plottedFids), 1),
                                  size="20pt")
         # create same number of viewboxes as file counts

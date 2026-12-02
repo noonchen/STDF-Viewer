@@ -16,7 +16,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pyqtgraph as pg
 import pytest
+from PyQt5.QtCore import QEvent, QPointF, Qt
+from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication
+from pyqtgraph import LabelItem
+from pyqtgraph.GraphicsScene.exportDialog import ExportDialog
 
 from deps.SharedSrc import get_png_size, pyqtGraphPlot2Bytes
 
@@ -34,8 +38,38 @@ def _chart_with_title(title: str):
 
     chart = GraphicViewWithMenu()
     chart.plotlayout.addLabel(title, row=0, col=0, size="20pt")
-    pg.PlotItem(parent=chart.plotlayout, row=1, col=0)
+    view = pg.ViewBox()
+    pitem = pg.PlotItem(viewBox=view)
+    chart.plotlayout.addItem(pitem, row=1, col=0)
+    # the app fills view_list in draw(); mirror that so the context-menu
+    # export workaround (which requires a non-empty view_list) is exercised
+    chart.view_list.append(view)
     return chart
+
+
+def _histo_chart(test_name: str):
+    """A real HistoChart driven through setData(), as genPlot() does."""
+    from deps.ChartWidgets import HistoChart
+
+    chart = HistoChart()
+    chart.setData({
+        "TestInfo": {
+            0: {"TEST_NUM": 42, "TEST_NAME": test_name, "LLimit": 0.0,
+                "LSpec": 1.0, "HLimit": 10.0, "HSpec": 9.0, "Unit": ""}
+        },
+        "Data": {
+            0: {1: {"dutList": [1, 2, 3, 4, 5],
+                    "dataList": [1.0, 2.0, 3.0, 4.0, 5.0],
+                    "Min": 1.0, "Max": 5.0, "Mean": 3.0,
+                    "Median": 3.0, "SDev": 1.5}}
+        },
+    })
+    return chart
+
+
+def _title_label(chart):
+    # the title is the LabelItem added first to the plot layout
+    return next(it for it in chart.plotlayout.items if isinstance(it, LabelItem))
 
 
 def test_long_title_not_cropped(qapp):
@@ -58,3 +92,24 @@ def test_short_title_still_exports(qapp):
     width, height = get_png_size(buf)
     assert width >= content_width
     assert height > 0
+
+
+def test_shown_histo_title_fits_view(qapp):
+    # on screen the title must not be clipped by the view edge
+    chart = _histo_chart(LONG_TITLE)
+    chart.show()
+    qapp.processEvents()
+    assert _title_label(chart).itemRect().width() <= chart.width()
+
+
+def test_context_menu_export_defaults_to_entire_scene(qapp):
+    # right-click "Export..." must default to the whole chart (title +
+    # all plots), not a single plot area
+    chart = _chart_with_title("42 ShortTest")
+    ev = QMouseEvent(QEvent.Type.MouseButtonPress, QPointF(10, 10),
+                     Qt.MouseButton.RightButton, Qt.MouseButton.RightButton,
+                     Qt.NoModifier)
+    chart.showContextMenu(ev)
+    dialog = ExportDialog(chart.sceneObj)
+    dialog.show(chart.sceneObj.contextMenuItem)
+    assert dialog.ui.itemTree.currentItem().text(0) == "Entire Scene"
