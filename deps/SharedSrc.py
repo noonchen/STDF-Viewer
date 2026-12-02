@@ -805,7 +805,16 @@ def get_png_size(image: io.BytesIO):
 
 def pyqtGraphPlot2Bytes(chart) -> io.BytesIO:
     if isinstance(chart, pg.GraphicsView):
-        exp = ImageExporter(chart.sceneObj)
+        # pyqtgraph's ImageExporter targets the view's viewport (its
+        # Exporter.getTargetRect returns the view widget's rect for a
+        # scene target), and the report charts are never sized before
+        # the export. Fit the view to the scene's content rect first,
+        # otherwise content wider than the view (e.g. a long TEST_NAME
+        # title) is cropped from the exported image.
+        scene = chart.sceneObj
+        chart.resize(int(scene.sceneRect().width()),
+                     int(scene.sceneRect().height()))
+        exp = ImageExporter(scene)
         img: QtGui.QImage = exp.export(toBytes=True)
         # use bytearray to store data
         ba = QtCore.QByteArray()
