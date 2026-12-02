@@ -22,9 +22,12 @@ from PyQt5.QtWidgets import QApplication
 from pyqtgraph import LabelItem
 from pyqtgraph.GraphicsScene.exportDialog import ExportDialog
 
-from deps.SharedSrc import get_png_size, pyqtGraphPlot2Bytes
+from deps.SharedSrc import get_png_size, getSetting, pyqtGraphPlot2Bytes
 
 LONG_TITLE = "42 Some_very_long_test_name_with_a_lot_of_detail_Leakage_Current_VDD_25C"
+# long enough to overflow the 800px view at 20pt, short enough to fit
+# one line at the 8pt font floor
+FIT_NAME = "Some_very_long_test_name_with_a_lot_of_detail_Leakage_Current"
 
 
 @pytest.fixture(scope="module")
@@ -64,6 +67,24 @@ def _histo_chart(test_name: str):
                     "Median": 3.0, "SDev": 1.5}}
         },
     })
+    return chart
+
+
+def _histo_chart_multifile(test_name: str, nfiles: int, unit: str = "uA"):
+    """A HistoChart with one data set per file, as multi-file selection
+    produces (one histogram per file)."""
+    from deps.ChartWidgets import HistoChart
+
+    chart = HistoChart()
+    info, data = {}, {}
+    for fid in range(nfiles):
+        info[fid] = {"TEST_NUM": 42, "TEST_NAME": test_name, "LLimit": 0.0,
+                     "LSpec": 1.0, "HLimit": 10.0, "HSpec": 9.0, "Unit": unit}
+        data[fid] = {1: {"dutList": [1, 2, 3, 4, 5],
+                         "dataList": [1.0, 2.0, 3.0, 4.0, 5.0],
+                         "Min": 1.0, "Max": 5.0, "Mean": 3.0,
+                         "Median": 3.0, "SDev": 1.5}}
+    chart.setData({"TestInfo": info, "Data": data})
     return chart
 
 
@@ -113,3 +134,69 @@ def test_context_menu_export_defaults_to_entire_scene(qapp):
     dialog = ExportDialog(chart.sceneObj)
     dialog.show(chart.sceneObj.contextMenuItem)
     assert dialog.ui.itemTree.currentItem().text(0) == "Entire Scene"
+
+
+def test_long_title_single_line_multifile(qapp):
+    # multi-file selection draws one histogram per file; the shared
+    # title must stay on a single line. Qt would otherwise split the
+    # long unbreakable test name over many lines, and the tall title
+    # squeezes the per-file plots
+    getSetting().gen.vert_bar = False
+    chart = _histo_chart_multifile(FIT_NAME, 3)
+    chart.resize(800, 480)
+    chart.show()
+    qapp.processEvents()
+    title = _title_label(chart)
+    block = title.item.document().begin()
+    assert block.isValid()
+    assert block.layout().lineCount() == 1
+    assert title.itemRect().width() <= chart.width()
+
+
+def test_title_lines_centered_when_wrapping(qapp):
+    # a name that still overflows at the 8pt font floor wraps to
+    # several lines; those lines must be centered, not left-aligned
+    getSetting().gen.vert_bar = False
+    chart = _histo_chart("Some_very_long_test_name_with_a_lot_of_detail" * 4)
+    chart.resize(800, 480)
+    chart.show()
+    qapp.processEvents()
+    title = _title_label(chart)
+    block = title.item.document().begin()
+    assert block.isValid()
+    lines = 0
+    while block.isValid():
+        assert block.blockFormat().alignment() & Qt.AlignHCenter
+        block = block.next()
+        lines += 1
+    assert lines >= 1
+
+
+def test_histo_value_axis_label_fits_plot_horizontal(qapp):
+    # horizontal bars: the test name runs along the left axis (rotated
+    # 90 deg) and must fit the plot height, not be cropped by the
+    # window edge
+    getSetting().gen.vert_bar = False
+    chart = _histo_chart_multifile(FIT_NAME, 3)
+    chart.resize(800, 480)
+    chart.show()
+    qapp.processEvents()
+    axis = chart.pitem_list[0].getAxis("left")
+    assert axis.labelText
+    assert axis.label.boundingRect().width() <= chart.view_list[0].height() + 1
+
+
+def test_histo_value_axis_label_fits_plot_vertical(qapp):
+    # vertical bars: the test name runs along the bottom axis of the
+    # last plot and must fit the plot width
+    getSetting().gen.vert_bar = True
+    try:
+        chart = _histo_chart_multifile(FIT_NAME, 3)
+        chart.resize(800, 480)
+        chart.show()
+        qapp.processEvents()
+        axis = chart.pitem_list[-1].getAxis("bottom")
+        assert axis.labelText
+        assert axis.label.boundingRect().width() <= chart.view_list[-1].width() + 1
+    finally:
+        getSetting().gen.vert_bar = False

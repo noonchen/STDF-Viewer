@@ -752,6 +752,7 @@ class TrendChart(GraphicViewWithMenu):
         self.validData = False
         self.fileNames = []
         self.titleLabel = None
+        self.pitem_list = []
         
     def setFileNames(self, names: list):
         self.fileNames = names
@@ -765,8 +766,12 @@ class TrendChart(GraphicViewWithMenu):
     def _fitTitle(self):
         # the title label reserves its full text width as the layout's
         # minimum width, so a long test name overflows the view and gets
-        # clipped; wrap the title to the view width, and shrink the font
-        # (down to a floor) if a single unbreakable word still overflows
+        # clipped. Shrink the font (down to a floor) until the title
+        # fits on a single line: Qt would otherwise split long
+        # unbreakable words over many lines, and the tall, left-aligned
+        # block squeezes the plots. Wrapping is kept as a safety net
+        # for names that still overflow at the floor, with centered
+        # lines.
         # (getattr: resizeEvent fires from setCentralWidget during
         # __init__, before titleLabel is assigned)
         label = getattr(self, "titleLabel", None)
@@ -775,28 +780,53 @@ class TrendChart(GraphicViewWithMenu):
         available = self.width() - 20
         if available <= 0:
             return
-        label.setText(label.text, size="20pt")
-        label.item.setTextWidth(available)
-        label.updateMin()
+        text = label.text
         pt = 20
-        while pt > 8 and label.itemRect().width() > available:
+        label.setText(text, size=f"{pt}pt")
+        label.item.setTextWidth(available)
+        while pt > 8 and self._titleLineCount(label) > 1:
             pt -= 1
-            label.setText(label.text, size=f"{pt}pt")
+            label.setText(text, size=f"{pt}pt")
             label.item.setTextWidth(available)
-            label.updateMin()
+        self._centerTitleLines(label)
+        label.updateMin()
         # the view sized the layout to the title's (unwrapped) minimum
         # width; now that the title fits, re-apply the viewport size so
         # the layout shrinks back and the title cell is inside the view
         if self.centralWidget is not None and self.centralWidget.width() > self.width():
             self.setRange(self.range, padding=0, disableAutoPixel=False)
 
+    @staticmethod
+    def _titleLineCount(label):
+        block = label.item.document().begin()
+        return block.layout().lineCount() if block.isValid() else 0
+
+    @staticmethod
+    def _centerTitleLines(label):
+        block = label.item.document().begin()
+        while block.isValid():
+            fmt = block.blockFormat()
+            fmt.setAlignment(Qt.AlignHCenter)
+            QtGui.QTextCursor(block).setBlockFormat(fmt)
+            block = block.next()
+
+    def _fitAxisLabels(self):
+        """Fit the value axis label to the plot.
+
+        No-op on TrendChart (its axis label is the short "Test Value"
+        caption); overridden by HistoChart, whose value axis carries
+        the test name.
+        """
+
     def showEvent(self, ev):
         super().showEvent(ev)
         self._fitTitle()
+        self._fitAxisLabels()
 
     def resizeEvent(self, ev):
         super().resizeEvent(ev)
         self._fitTitle()
+        self._fitAxisLabels()
         
     def setData(self, dataDict: dict):
         '''
@@ -1167,11 +1197,52 @@ class HistoChart(TrendChart):
                 view.__getattribute__(linkAttr)(self.view_list[0])
             # append view for counting plots
             self.view_list.append(view)
+            self.pitem_list.append(pitem)
         
         # vertical mode, show axis of last plot, loop ends
         if isVertical:
             pitem.getAxis(valueAxis).setStyle(showValues=True)
             pitem.getAxis(valueAxis).setLabel(self.test_name + f" ({unit})" if unit else "")
+
+    def _fitAxisLabels(self):
+        # the value axis label carries the test name; rotated 90 deg on
+        # the left axis (horizontal bars) it runs along the plot
+        # height, on the bottom axis (vertical bars) along the plot
+        # width. Shrink the font (down to a floor) and truncate with
+        # an ellipsis so the label is not cropped by the window edge
+        # (getattr: resizeEvent fires from setCentralWidget during
+        # __init__, before the lists are assigned)
+        if not getattr(self, "view_list", None) or not getattr(self, "pitem_list", None):
+            return
+        if ss.getSetting().gen.vert_bar:
+            axis = self.pitem_list[-1].getAxis("bottom")
+            maxLen = self.view_list[-1].width()
+        else:
+            axis = self.pitem_list[0].getAxis("left")
+            maxLen = self.view_list[0].height()
+        self._fitAxisLabel(axis, maxLen)
+
+    @staticmethod
+    def _fitAxisLabel(axis, maxLen):
+        label = axis.label
+        if label is None or not axis.labelText or maxLen <= 0:
+            return
+        if label.boundingRect().width() <= maxLen:
+            return
+        pt = label.font().pointSize()
+        if pt <= 0:
+            pt = 9
+        while pt > 6 and label.boundingRect().width() > maxLen:
+            pt -= 1
+            axis.setLabel(axis.labelText, **{**axis.labelStyle, "font-size": f"{pt}pt"})
+        if label.boundingRect().width() > maxLen:
+            # still overflows at the font floor: truncate with an
+            # ellipsis (average char width at the current size)
+            text = axis.labelText
+            width = label.boundingRect().width()
+            n = max(int(len(text) * maxLen / width) - 1, 1)
+            axis.setLabel(text[:n] + "\u2026",
+                          **{**axis.labelStyle, "font-size": f"{pt}pt"})
 
 
 class AxisItemRotText(pg.AxisItem):
