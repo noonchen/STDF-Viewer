@@ -24,6 +24,8 @@
 
 
 
+import html
+import math
 from PyQt5 import QtWidgets, QtGui
 from PyQt5.QtWidgets import QMenu, QAction
 from PyQt5.QtCore import Qt, QTimer, QPoint, QPointF, QRectF, QLineF
@@ -220,6 +222,15 @@ class PlotMenu(QMenu):
 
 class GraphicViewWithMenu(pg.GraphicsView):
     def __init__(self, minWidth=800, minHeight=400):
+        # initialize before super().__init__(): GraphicsView.__init__ calls
+        # setCentralItem() -> resizeEvent(None) before returning
+        self.titleLabel = None
+        self.view_list = []
+        self.pitem_list = []
+        self._isVertical = False
+        self._refitPending = False
+        self._inFit = False
+        self.plotlayout = None
         super().__init__()
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.MinimumExpanding, 
                            QtWidgets.QSizePolicy.Policy.MinimumExpanding)
@@ -228,14 +239,221 @@ class GraphicViewWithMenu(pg.GraphicsView):
         self.plotlayout = pg.GraphicsLayout()
         self.setCentralWidget(self.plotlayout)
         self.menu = PlotMenu()
-        # storing all viewboxes for changing 
-        # options
-        self.view_list = []
         self.connectActions()
         self.showDutSignal = None
         
     def setShowDutSignal(self, signal):
         self.showDutSignal = signal
+
+    def _fitTitle(self):
+        # the title label reserves its full text width as the layout's
+        # minimum width, so a long test name overflows the view and gets
+        # clipped. Shrink the font (down to a floor) and split the text
+        # over at most two centered lines: Qt would otherwise split long
+        # unbreakable words over many lines, and the tall block
+        # squeezes the plots.
+        label = self.titleLabel
+        if label is None:
+            return
+        l_m, _, r_m, _ = self.plotlayout.layout.getContentsMargins()
+        available = self.width() - l_m - r_m - 4
+        if available <= 0:
+            return
+        text = label.text
+        pt = 20
+        label.item.setTextWidth(-1)
+        label.setText(text, size=f"{pt}pt")
+        if label.item.boundingRect().width() > available:
+            label.item.setTextWidth(available)
+            while pt > 8 and self._textLineCount(label.item) > 2:
+                pt -= 1
+                label.setText(text, size=f"{pt}pt")
+                label.item.setTextWidth(available)
+            self._centerTextLines(label.item)
+            label.updateMin()
+            label.resizeEvent(None)
+        # the view sized the layout to the title's (unwrapped) minimum
+        # width; now that the title fits, re-apply the viewport size so
+        # the layout shrinks back and the title cell is inside the view
+        if self.centralWidget is not None and self.centralWidget.width() > self.width():
+            self.setRange(QRectF(0, 0, self.width(), self.height()),
+                          padding=0, disableAutoPixel=False)
+
+    @staticmethod
+    def _textLineCount(textItem: QtWidgets.QGraphicsTextItem) -> int:
+        count = 0
+        block = textItem.document().begin()
+        while block.isValid():
+            count += block.layout().lineCount()
+            block = block.next()
+        return count
+
+    @staticmethod
+    def _centerTextLines(textItem: QtWidgets.QGraphicsTextItem):
+        # center each (wrapped) line within the text block, so a short
+        # last line does not read as left-aligned
+        block = textItem.document().begin()
+        while block.isValid():
+            fmt = block.blockFormat()
+            fmt.setAlignment(Qt.AlignHCenter)
+            QtGui.QTextCursor(block).setBlockFormat(fmt)
+            block = block.next()
+
+    def _clearPlotSizeConstraints(self):
+        n = len(self.pitem_list)
+        if n <= 1:
+            return
+        layout = self.plotlayout.layout
+        if self._isVertical:
+            for idx in range(n):
+                row = idx + 1
+                layout.setRowMinimumHeight(row, 0)
+                layout.setRowMaximumHeight(row, 1e9)
+                layout.setRowPreferredHeight(row, -1)
+        else:
+            for col in range(n):
+                layout.setColumnMinimumWidth(col, 0)
+                layout.setColumnMaximumWidth(col, 1e9)
+                layout.setColumnPreferredWidth(col, -1)
+
+    def _equalizePlots(self):
+        # give every per-file plot the same ViewBox width (or height in
+        # vertical mode) by distributing the non-ViewBox axis overhead
+        # across the grid's column widths (row heights) instead of
+        # bloating unlabelled sibling axes into blank gutters
+        n = len(self.pitem_list)
+        if n <= 1 or len(self.view_list) != n:
+            return
+        layout = self.plotlayout.layout
+        self._clearPlotSizeConstraints()
+        l_m, t_m, r_m, b_m = layout.getContentsMargins()
+        if self._isVertical:
+            if self.centralWidget is not None and self.centralWidget.height() > self.height():
+                self.setRange(QRectF(0, 0, self.width(), self.height()),
+                              padding=0, disableAutoPixel=False)
+            layout.activate()
+            title_h = self.titleLabel.height() if self.titleLabel is not None else 0.0
+            v_space = max(0.0, layout.verticalSpacing())
+            gaps = n if self.titleLabel is not None else n - 1
+            total_h = self.plotlayout.height() - t_m - b_m - title_h - v_space * gaps
+            if total_h <= 0:
+                return
+            overheads = [p.height() - v.height()
+                         for p, v in zip(self.pitem_list, self.view_list, strict=True)]
+            vb_h = (total_h - sum(overheads)) / n
+            if vb_h <= 10:
+                return
+            for idx, oh in enumerate(overheads):
+                row = idx + 1
+                row_h = vb_h + oh
+                layout.setRowMinimumHeight(row, row_h)
+                layout.setRowMaximumHeight(row, row_h)
+                layout.setRowPreferredHeight(row, row_h)
+        else:
+            if self.centralWidget is not None and self.centralWidget.width() > self.width():
+                self.setRange(QRectF(0, 0, self.width(), self.height()),
+                              padding=0, disableAutoPixel=False)
+            layout.activate()
+            h_space = max(0.0, layout.horizontalSpacing())
+            total_w = self.plotlayout.width() - l_m - r_m - h_space * (n - 1)
+            if total_w <= 0:
+                return
+            overheads = [p.width() - v.width()
+                         for p, v in zip(self.pitem_list, self.view_list, strict=True)]
+            vb_w = (total_w - sum(overheads)) / n
+            if vb_w <= 10:
+                return
+            for col, oh in enumerate(overheads):
+                col_w = vb_w + oh
+                layout.setColumnMinimumWidth(col, col_w)
+                layout.setColumnMaximumWidth(col, col_w)
+                layout.setColumnPreferredWidth(col, col_w)
+        layout.activate()
+
+    def _fitAxisLabels(self):
+        # subclasses override to fit axis labels before equalizing plots
+        self._inFit = True
+        try:
+            self._equalizePlots()
+        finally:
+            self._inFit = False
+
+    def _scheduleRefit(self):
+        # re-fit on the next tick when an on-screen axis changes width/height
+        # (e.g. tick texts measured on paint or after interactive zoom/pan)
+        if self._inFit or self._refitPending or not self.isVisible():
+            return
+        self._refitPending = True
+        QTimer.singleShot(0, self._runScheduledRefit)
+
+    def _runScheduledRefit(self):
+        self._refitPending = False
+        if not self.isVisible():
+            return
+        self._fitAxisLabels()
+
+    def _prePaintScene(self, w: float, h: float):
+        # render once onto a scratch QPicture so every AxisItem executes
+        # generateDrawSpecs/drawPicture and measures its real tick label
+        # text widths/heights without needing to show the widget
+        pic = QtGui.QPicture()
+        painter = QtGui.QPainter(pic)
+        try:
+            rect = QRectF(0, 0, w, h)
+            self.sceneObj.render(painter, rect, rect)
+        finally:
+            painter.end()
+
+    def prepareExport(self):
+        # apply on-screen fitting (title, axis labels, equal per-file
+        # plot sizes) and measure tick texts synchronously on a chart
+        # that was never shown — avoids app.processEvents() re-entrancy
+        # during background report export
+        w = max(self.width(), self.minimumWidth())
+        h = max(self.height(), self.minimumHeight())
+        if self.titleLabel is None:
+            # unfitted custom GraphicsView: expand to cover full scene
+            # content (e.g. a label added without titleLabel tracking)
+            sr = self.sceneObj.sceneRect()
+            w = max(w, math.ceil(sr.width()))
+            h = max(h, math.ceil(sr.height()))
+        if w <= 0 or h <= 0:
+            return
+        self._clearPlotSizeConstraints()
+        self.resize(w, h)
+        rect = QRectF(0, 0, w, h)
+        self.setRange(rect, padding=0, disableAutoPixel=False)
+        self.plotlayout.layout.activate()
+        self._fitTitle()
+        self._fitAxisLabels()
+        self.plotlayout.layout.activate()
+        # two synchronous pre-paint passes let every AxisItem measure
+        # its real tick label sizes (pass 1) and settle after axis
+        # labels and per-file plot columns/rows adjust (pass 2)
+        for _ in range(2):
+            self._prePaintScene(w, h)
+            self.plotlayout.layout.activate()
+            self._fitAxisLabels()
+            self.plotlayout.layout.activate()
+        # reset Qt's sticky sceneRect (which never shrinks after the
+        # pre-fit title expanded it) so ImageExporter renders 1:1 with
+        # no blank margins
+        self.sceneObj.setSceneRect(rect)
+        self.setRange(rect, padding=0, disableAutoPixel=False)
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        self._fitTitle()
+        self._fitAxisLabels()
+
+    def resizeEvent(self, ev):
+        if self.plotlayout is None:
+            super().resizeEvent(ev)
+            return
+        self._clearPlotSizeConstraints()
+        super().resizeEvent(ev)
+        self._fitTitle()
+        self._fitAxisLabels()
     
     def mousePressEvent(self, ev: QtGui.QMouseEvent):
         if ev.button() == Qt.MouseButton.RightButton:
@@ -751,11 +969,6 @@ class TrendChart(GraphicViewWithMenu):
         self.y_max = np.nan
         self.validData = False
         self.fileNames = []
-        self.titleLabel = None
-        self.pitem_list = []
-        self._eqState = None
-        self._eqStable = 0
-        self._eqActive = False
         
     def setFileNames(self, names: list):
         self.fileNames = names
@@ -765,144 +978,6 @@ class TrendChart(GraphicViewWithMenu):
         file_text.setSecondText(self.fileNames[fid] if fid < len(self.fileNames) else "")
         file_text.setParentItem(parent)
         file_text.anchor(itemPos=(1, 1), parentPos=(1, 1), offset=(-10, -10))
-        
-    def _fitTitle(self):
-        # the title label reserves its full text width as the layout's
-        # minimum width, so a long test name overflows the view and gets
-        # clipped. Shrink the font (down to a floor) and split the text
-        # over at most two centered lines: Qt would otherwise split long
-        # unbreakable words over many lines, and the tall block
-        # squeezes the plots.
-        # (getattr: resizeEvent fires from setCentralWidget during
-        # __init__, before titleLabel is assigned)
-        label = getattr(self, "titleLabel", None)
-        if label is None:
-            return
-        available = self.width() - 20
-        if available <= 0:
-            return
-        text = label.text
-        pt = 20
-        label.setText(text, size=f"{pt}pt")
-        label.item.setTextWidth(available)
-        while pt > 8 and self._textLineCount(label.item) > 2:
-            pt -= 1
-            label.setText(text, size=f"{pt}pt")
-            label.item.setTextWidth(available)
-        self._centerTextLines(label.item)
-        label.updateMin()
-        # the view sized the layout to the title's (unwrapped) minimum
-        # width; now that the title fits, re-apply the viewport size so
-        # the layout shrinks back and the title cell is inside the view
-        if self.centralWidget is not None and self.centralWidget.width() > self.width():
-            self.setRange(self.range, padding=0, disableAutoPixel=False)
-
-    @staticmethod
-    def _textLineCount(textItem: QtWidgets.QGraphicsTextItem):
-        block = textItem.document().begin()
-        return block.layout().lineCount() if block.isValid() else 0
-
-    @staticmethod
-    def _centerTextLines(textItem: QtWidgets.QGraphicsTextItem):
-        # center each (wrapped) line within the text block, so a short
-        # last line does not read as left-aligned
-        block = textItem.document().begin()
-        while block.isValid():
-            fmt = block.blockFormat()
-            fmt.setAlignment(Qt.AlignHCenter)
-            QtGui.QTextCursor(block).setBlockFormat(fmt)
-            block = block.next()
-
-    def _fitAxisLabels(self):
-        # trend charts carry no long axis label to fit; only equalize
-        # the per-file plot sizes (HistoChart overrides this to also
-        # fit the test-name label on the value axis)
-        if not (getattr(self, "view_list", None) and getattr(self, "pitem_list", None)):
-            return
-        self._settleAxis(self.pitem_list[0].getAxis("left"))
-
-    def _settleAxis(self, axis):
-        # the reference axis (carrying the values and/or label) is
-        # larger than its siblings on the other plots, so the per-file
-        # plots would not line up; pin the siblings to its (fixed)
-        # size. The geometry only reaches its final values after a few
-        # layout/render passes (the tick texts are measured during
-        # drawing, and the views settle one after another), so re-run
-        # until it is stable for a couple of consecutive passes.
-        if not (getattr(self, "view_list", None) and getattr(self, "pitem_list", None)
-                and len(self.pitem_list) > 1):
-            return
-        horizontal = axis.orientation in ("bottom", "top")
-        size = axis.height() if horizontal else axis.width()
-        # register the twins so the reference axis keeps propagating
-        # its size to them after the settle chain stops (e.g. during
-        # the export render)
-        if isinstance(axis, AxisItemCenterLabel):
-            axis.setTwinAxes([pitem.getAxis(axis.orientation)
-                              for pitem in self.pitem_list
-                              if pitem.getAxis(axis.orientation) is not axis])
-        changed = False
-        for pitem in self.pitem_list:
-            other = pitem.getAxis(axis.orientation)
-            if other is axis:
-                continue
-            cur = other.height() if horizontal else other.width()
-            if abs(cur - size) > 0.5:
-                if horizontal:
-                    other.setHeight(size)
-                else:
-                    other.setWidth(size)
-                changed = True
-        state = ((round(size, 1),)
-                 + tuple(round(v.width(), 1) for v in self.view_list)
-                 + tuple(round(v.height(), 1) for v in self.view_list))
-        prev = self._eqState
-        self._eqState = state
-        if changed or prev != state:
-            self._eqStable = 0
-        else:
-            self._eqStable += 1
-        # stop only once the geometry stayed unchanged for a couple of
-        # consecutive passes
-        if changed or self._eqStable < 3:
-            self._eqActive = True
-            self.plotlayout.update()
-            QTimer.singleShot(0, self._settleStep)
-
-    def _settleStep(self):
-        # re-entry point of the settle chain (self-dispatched, so the
-        # subclass fit is picked up)
-        self._fitAxisLabels()
-
-    def prepareExport(self):
-        # apply the on-screen fitting (title, axis labels, equal
-        # per-file plot sizes) to a chart that was never shown, so an
-        # export of it matches the on-screen appearance
-        app = QtWidgets.QApplication.instance()
-        if app is None:
-            return
-        if self.width() <= 0:
-            self.resize(800, 400)
-        # let the layout size the views, then run the fit; the settle
-        # chain needs a few event-loop passes (the axis tick texts are
-        # measured during drawing)
-        app.processEvents()
-        self._fitTitle()
-        self._fitAxisLabels()
-        for i in range(30):
-            app.processEvents()
-            if i >= 2 and (self._eqStable >= 3 or not self._eqActive):
-                break
-
-    def showEvent(self, ev):
-        super().showEvent(ev)
-        self._fitTitle()
-        self._fitAxisLabels()
-
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        self._fitTitle()
-        self._fitAxisLabels()
         
     def setData(self, dataDict: dict):
         '''
@@ -955,18 +1030,18 @@ class TrendChart(GraphicViewWithMenu):
         plottedFids = [fid for fid in sorted(self.testInfo.keys())
                        if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
         # add title
-        self.titleLabel = self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
-                                 rowspan=1, colspan=max(len(plottedFids), 1),
-                                 size="20pt")
+        self.titleLabel = self.plotlayout.addLabel(
+            html.escape(f"{self.test_num} {self.test_name}"), row=0, col=0,
+            rowspan=1, colspan=max(len(plottedFids), 1), size="20pt")
         # create same number of viewboxes as file counts
         for col, fid in enumerate(plottedFids):
             isFirstPlot = len(self.view_list) == 0
             view = TrendViewBox()
             view.setFileID(fid)
-            # plotitem setup; the first plot's left axis propagates
-            # its size to the value-less left axes of the other plots
-            # (equal graph widths)
-            axisItems = {"left": AxisItemCenterLabel("left")} if isFirstPlot else None
+            # plotitem setup; the first plot's left axis notifies the
+            # chart on size change so per-file plot widths stay equal
+            axisItems = ({"left": AxisItemCenterLabel("left", onSizeChanged=self._scheduleRefit)}
+                         if isFirstPlot else None)
             pitem = pg.PlotItem(viewBox=view, axisItems=axisItems)
             pitem.addLegend((0, 1), labelTextSize="12pt")
             # iterate site data and draw in a same plot item
@@ -1026,8 +1101,9 @@ class TrendChart(GraphicViewWithMenu):
             # labels and file id
             unit = infoDict["Unit"]
             if isFirstPlot:
-                pitem.getAxis("left").setLabel(f"Test Value" + f" ({unit})" if unit else "")
-            pitem.getAxis("bottom").setLabel(f"DUTIndex")
+                pitem.getAxis("left").setLabel(
+                    html.escape(f"Test Value ({unit})" if unit else "Test Value"))
+            pitem.getAxis("bottom").setLabel("DUTIndex")
             if len(plottedFids) > 1:
                 # only add if there are multiple files
                 self.addFileLabel(view, fid)
@@ -1043,11 +1119,10 @@ class TrendChart(GraphicViewWithMenu):
                            minXRange=2)                 # avoid zoom too deep
             # add to layout
             self.plotlayout.addItem(pitem, row=1, col=col, rowspan=1, colspan=1)
-            # link current viewbox to previous; 2nd+ plots keep a
-            # value-less, label-less left axis so its width can be
-            # pinned to the first plot's axis (equal graph widths)
+            # link current viewbox to previous, hide axis
+            # for 2nd+ plots
             if not isFirstPlot:
-                pitem.getAxis("left").setStyle(showValues=False)
+                pitem.getAxis("left").hide()
                 view.setYLink(self.view_list[0])
             # append view and plot for counting plots
             self.view_list.append(view)
@@ -1135,6 +1210,7 @@ class HistoChart(TrendChart):
     def draw(self):
         settings = ss.getSetting()
         isVertical = settings.gen.vert_bar
+        self._isVertical = isVertical
 
         # only files that carry the test and have data get a plot, so the
         # remaining plots stay adjacent when files are filtered out by the
@@ -1142,19 +1218,22 @@ class HistoChart(TrendChart):
         plottedFids = [fid for fid in sorted(self.testInfo.keys())
                        if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
         # add title
-        self.titleLabel = self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
-                                 rowspan=1, colspan=1 if isVertical else max(len(plottedFids), 1),
-                                 size="20pt")
+        self.titleLabel = self.plotlayout.addLabel(
+            html.escape(f"{self.test_num} {self.test_name}"), row=0, col=0,
+            rowspan=1, colspan=1 if isVertical else max(len(plottedFids), 1),
+            size="20pt")
         # create same number of viewboxes as file counts
         for index, fid in enumerate(plottedFids):
             isFirstPlot = len(self.view_list) == 0
             view = SVBarViewBox()
             view.setFileID(fid)
             # plotitem setup; the value axis keeps its (wrapped) label
-            # lines centered across pyqtgraph's label rebuilds
+            # lines centered across pyqtgraph's label rebuilds and
+            # triggers plot re-equalization when tick sizes change
             valueAxis = "bottom" if isVertical else "left"
-            pitem = pg.PlotItem(viewBox=view,
-                                axisItems={valueAxis: AxisItemCenterLabel(valueAxis)})
+            pitem = pg.PlotItem(
+                viewBox=view,
+                axisItems={valueAxis: AxisItemCenterLabel(valueAxis, onSizeChanged=self._scheduleRefit)})
             pitem.addLegend((0, 1), labelTextSize="12pt")
             # iterate site data and draw in a same plot item
             # if mean and median is enabled, draw them as well
@@ -1260,7 +1339,6 @@ class HistoChart(TrendChart):
                                 yMin=self.y_min, yMax=self.y_max,
                                 minYRange=minZoomRange, maxXRange=bar_base)
                 tickAxis = "bottom"
-                valueAxis = "left"
                 linkAttr = "setYLink"
             
             view.setRange(**rangeArg, padding=0.0)
@@ -1274,7 +1352,8 @@ class HistoChart(TrendChart):
             pitem.getAxis(tickAxis).setTicks([ticks])
             if isFirstPlot and not isVertical:
                 # horizontal mode, add axis label to first plot
-                pitem.getAxis(valueAxis).setLabel(self.test_name + f" ({unit})" if unit else "")
+                pitem.getAxis(valueAxis).setLabel(
+                    html.escape(f"{self.test_name} ({unit})" if unit else self.test_name))
             else:
                 pitem.getAxis(valueAxis).setStyle(showValues=False)
             if not isFirstPlot:
@@ -1284,9 +1363,10 @@ class HistoChart(TrendChart):
             self.pitem_list.append(pitem)
         
         # vertical mode, show axis of last plot, loop ends
-        if isVertical:
+        if isVertical and self.pitem_list:
             pitem.getAxis(valueAxis).setStyle(showValues=True)
-            pitem.getAxis(valueAxis).setLabel(self.test_name + f" ({unit})" if unit else "")
+            pitem.getAxis(valueAxis).setLabel(
+                html.escape(f"{self.test_name} ({unit})" if unit else self.test_name))
 
     def _fitAxisLabels(self):
         # the value axis label carries the test name; rotated 90 deg on
@@ -1295,19 +1375,20 @@ class HistoChart(TrendChart):
         # width. Shrink the font (down to a floor) and split the text
         # over at most two lines so the label is not cropped by the
         # window edge, without losing any information
-        # (getattr: resizeEvent fires from setCentralWidget during
-        # __init__, before the lists are assigned)
-        if not getattr(self, "view_list", None) or not getattr(self, "pitem_list", None):
+        if not self.view_list or not self.pitem_list:
             return
-        isVertical = ss.getSetting().gen.vert_bar
-        if isVertical:
-            axis = self.pitem_list[-1].getAxis("bottom")
-            maxLen = self.view_list[-1].width()
-        else:
-            axis = self.pitem_list[0].getAxis("left")
-            maxLen = self.view_list[0].height()
-        self._fitAxisLabel(axis, maxLen)
-        self._settleAxis(axis)
+        self._inFit = True
+        try:
+            if self._isVertical:
+                axis = self.pitem_list[-1].getAxis("bottom")
+                maxLen = self.view_list[-1].width()
+            else:
+                axis = self.pitem_list[0].getAxis("left")
+                maxLen = self.view_list[0].height()
+            self._fitAxisLabel(axis, maxLen)
+            self._equalizePlots()
+        finally:
+            self._inFit = False
 
     @staticmethod
     def _fitAxisLabel(axis, maxLen):
@@ -1317,62 +1398,84 @@ class HistoChart(TrendChart):
         # restart from the default font size (a larger plot may fit
         # the label again)
         axis.labelStyle.pop("font-size", None)
+        label.setTextWidth(-1)
         axis.setLabel(axis.labelText, **axis.labelStyle)
-        # wrap at the plot dimension so no line is cropped, then shrink
-        # the font (down to a floor) until the label needs at most two
-        # lines
-        label.setTextWidth(maxLen)
-        pt = label.font().pointSize()
-        if pt <= 0:
-            pt = 9
-        while pt > 6 and TrendChart._textLineCount(label) > 2:
-            pt -= 1
-            axis.setLabel(axis.labelText, **{**axis.labelStyle, "font-size": f"{pt}pt"})
+        # wrap at the plot dimension when the unwrapped text overflows,
+        # then shrink the font (down to a floor) until at most two lines
+        if label.boundingRect().width() > maxLen:
             label.setTextWidth(maxLen)
-        # center the lines on the axis (the last line is usually shorter)
-        TrendChart._centerTextLines(label)
+            pt = label.font().pointSize()
+            if pt <= 0:
+                pt = 9
+            while pt > 6 and GraphicViewWithMenu._textLineCount(label) > 2:
+                pt -= 1
+                axis.setLabel(axis.labelText, **{**axis.labelStyle, "font-size": f"{pt}pt"})
+                label.setTextWidth(maxLen)
+            # center the lines on the axis (the last line is usually shorter)
+            GraphicViewWithMenu._centerTextLines(label)
+        # re-measure the axis width/height and re-center the label
+        # position after wrapping changed its bounding rect
+        axis._adjustSize()
+        axis.resizeEvent(None)
 
 
 class AxisItemCenterLabel(pg.AxisItem):
-    """AxisItem whose wrapped label lines stay centered (pyqtgraph
-    rebuilds the label HTML on every range change, which resets the
-    block alignment), and whose size is propagated to its twin axes so
-    a row/column of plots stays aligned even when this axis resizes
-    after the layout has settled (the tick texts are measured during
-    drawing, including during the export render)."""
+    """AxisItem whose wrapped label lines stay centered across
+    pyqtgraph's label rebuilds (which reset block alignment), reserves
+    full height for multi-line wrapped labels, and notifies its owner
+    chart when its size changes on screen so sibling plots stay aligned."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, onSizeChanged=None, **kwargs):
         # must exist before super().__init__: the base constructor
         # already triggers a size update
-        self._twin_axes = []
+        self._on_size_changed = onSizeChanged
+        self._last_size = None
         super().__init__(*args, **kwargs)
 
-    def setTwinAxes(self, axes):
-        self._twin_axes = list(axes)
+    def _extraMultiLinePad(self) -> float:
+        # pyqtgraph reserves label.boundingRect().height() * 0.8, which
+        # fits a single line's document margin but under-reserves space
+        # when the label wraps onto 2+ lines
+        if (self.label is not None and self.label.isVisible()
+                and GraphicViewWithMenu._textLineCount(self.label) > 1):
+            return self.label.boundingRect().height() * 0.2
+        return 0.0
 
     def _updateLabel(self):
         super()._updateLabel()
         if self.labelText:
-            TrendChart._centerTextLines(self.label)
+            GraphicViewWithMenu._centerTextLines(self.label)
+            self._adjustSize()
+            self.resizeEvent(None)
 
     def _updateWidth(self):
         super()._updateWidth()
-        self._syncTwinSize()
+        if self.isVisible() and self.fixedWidth is None:
+            extra = self._extraMultiLinePad()
+            if extra > 0:
+                w = self.minimumWidth() + extra
+                self.setMaximumWidth(w)
+                self.setMinimumWidth(w)
+        self._notifySizeChanged()
 
     def _updateHeight(self):
         super()._updateHeight()
-        self._syncTwinSize()
+        if self.isVisible() and self.fixedHeight is None:
+            extra = self._extraMultiLinePad()
+            if extra > 0:
+                h = self.minimumHeight() + extra
+                self.setMaximumHeight(h)
+                self.setMinimumHeight(h)
+        self._notifySizeChanged()
 
-    def _syncTwinSize(self):
+    def _notifySizeChanged(self):
+        if self._on_size_changed is None:
+            return
         horizontal = self.orientation in ("bottom", "top")
-        size = self.height() if horizontal else self.width()
-        for other in self._twin_axes:
-            cur = other.height() if horizontal else other.width()
-            if abs(cur - size) > 0.5:
-                if horizontal:
-                    other.setHeight(size)
-                else:
-                    other.setWidth(size)
+        size = self.minimumHeight() if horizontal else self.minimumWidth()
+        if self._last_size is None or abs(size - self._last_size) > 0.5:
+            self._last_size = size
+            self._on_size_changed()
 
 
 class AxisItemRotText(pg.AxisItem):
@@ -1441,16 +1544,20 @@ class AxisItemRotText(pg.AxisItem):
             max_width = max(new_w, max_width)
             max_height = max(new_h, max_height)
 
-        #  Adjust the width or height
+        #  Adjust the width or height (never shrink textWidth below the
+        #  unrotated width measured by generateDrawSpecs, or its
+        #  boundingRect check drops wider tick labels on the next pass)
         if self.orientation in ['left', 'right']:
-            self.textWidth = max_width
+            if max_width > self.textWidth:
+                self.textWidth = max_width
             # not sure why ticks will be hidden if enabled,
             # but it doesn't matter, original width will always
             # larger than rotated, visually: more spaces.
             # self._updateWidth()
         else:
-            self.textHeight = max_height * 1.8
-            self._updateHeight()
+            if max_height > 0:
+                self.textHeight = max_height * 1.8
+                self._updateHeight()
 
 
 class BinChartGenerator:
@@ -1514,11 +1621,12 @@ class BinChartGenerator:
             binColorDict = self.sbinColor
             binTypeName = "Software Bin"
         # add title
-        gvm.plotlayout.addLabel(f"{binTypeName}{self.titleSuffix}", 
-                                row=0, col=0, 
-                                rowspan=1, 
-                                colspan=1 if self.isVertical else max(num_files, 1), 
-                                size="20pt")
+        gvm._isVertical = self.isVertical
+        gvm.titleLabel = gvm.plotlayout.addLabel(
+            html.escape(f"{binTypeName}{self.titleSuffix}"),
+            row=0, col=0, rowspan=1,
+            colspan=1 if self.isVertical else max(num_files, 1),
+            size="20pt")
         if num_files == 0:
             return gvm
         
@@ -1594,6 +1702,7 @@ class BinChartGenerator:
             # this list is for storing all
             # view boxes from HBIN/SBIN plot
             gvm.view_list.append(view_bin)
+            gvm.pitem_list.append(pitem)
             if isLastPlot:
                 if self.isVertical:
                     # vertical mode, show axis of last plot
@@ -1703,10 +1812,12 @@ class WaferMap(GraphicViewWithMenu):
         if invertY:
             waferView.invertY(True)
         view_legend.autoRange()
-        # title
+        # title (span all 3 columns so fitting the title to view width
+        # does not squeeze the legend column in col 2)
         site_info = "All Site" if -1 in sites else f"Site {','.join(map(str, sites))}"
-        self.plotlayout.addLabel(f"{waferID} - {site_info}", row=0, col=0, 
-                                 rowspan=1, colspan=2, size="20pt")
+        self.titleLabel = self.plotlayout.addLabel(
+            html.escape(f"{waferID} - {site_info}"), row=0, col=0,
+            rowspan=1, colspan=3, size="20pt")
         # die size
         if die_size:
             dieSizeText = pg.LabelItem(die_size, size="12pt", color="#000000", anchor=(0, 0))

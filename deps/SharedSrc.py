@@ -11,7 +11,7 @@
 # <<licensetext>>
 #
 
-import io, os, sys, logging, datetime
+import io, math, os, sys, logging, datetime
 import subprocess, platform
 import numpy as np
 import tomlkit, tomllib
@@ -807,31 +807,23 @@ def pyqtGraphPlot2Bytes(chart) -> io.BytesIO:
     if isinstance(chart, pg.GraphicsView):
         scene = chart.sceneObj
         if hasattr(chart, "prepareExport"):
-            # the report charts are never shown, so the on-screen
-            # fitting (title, axis labels, equal per-file plot sizes)
-            # is not applied; run it first so the export matches the
-            # on-screen appearance.
+            # report charts are never shown, so run on-screen fitting
+            # (title, axis labels, equal per-file plots) and tick-text
+            # measurement synchronously before exporting
             chart.prepareExport()
-            # the scene rect can be stale: Qt expands it to contain
-            # the central item's children and never shrinks it, so
-            # after the fitting the view still shows the pre-fit
-            # extent. Re-apply the viewport range to the fitted
-            # content size (1:1 export, no blank margins).
-            content = scene.itemsBoundingRect()
-            chart.resize(int(content.width()), int(content.height()))
-            chart.setRange(QtCore.QRectF(0, 0, content.width(),
-                                         content.height()),
-                           padding=0, disableAutoPixel=False)
         else:
             # pyqtgraph's ImageExporter targets the view's viewport
-            # (its Exporter.getTargetRect returns the view widget's
-            # rect for a scene target), and the report charts are
-            # never sized before the export. Fit the view to the
-            # scene's content rect first, otherwise content wider
-            # than the view (e.g. a long TEST_NAME title) is cropped
-            # from the exported image.
-            chart.resize(int(scene.sceneRect().width()),
-                         int(scene.sceneRect().height()))
+            # (Exporter.getTargetRect returns the view widget's rect for
+            # a scene target). Ensure the view and its central range
+            # cover the full scene content before exporting.
+            sr = scene.sceneRect()
+            w = max(chart.width(), chart.minimumWidth(), math.ceil(sr.width()))
+            h = max(chart.height(), chart.minimumHeight(), math.ceil(sr.height()))
+            if w > 0 and h > 0:
+                chart.resize(w, h)
+                rect = QtCore.QRectF(0, 0, w, h)
+                chart.setRange(rect, padding=0, disableAutoPixel=False)
+                scene.setSceneRect(rect)
         exp = ImageExporter(scene)
         img: QtGui.QImage = exp.export(toBytes=True)
         # use bytearray to store data

@@ -36,6 +36,20 @@ def qapp():
     yield app
 
 
+@pytest.fixture(autouse=True)
+def _restore_settings():
+    settings = getSetting()
+    orig_vert = settings.gen.vert_bar
+    orig_symbols = dict(settings.gen.file_symbols)
+    orig_hbin = dict(settings.color.hbin_colors)
+    orig_sbin = dict(settings.color.sbin_colors)
+    yield
+    settings.gen.vert_bar = orig_vert
+    settings.gen.file_symbols = orig_symbols
+    settings.color.hbin_colors = orig_hbin
+    settings.color.sbin_colors = orig_sbin
+
+
 def _chart_with_title(title: str):
     from deps.ChartWidgets import GraphicViewWithMenu
 
@@ -295,17 +309,13 @@ def test_trend_equal_plot_widths_multifile(qapp):
 
 def test_export_applies_on_screen_fitting(qapp):
     # a chart that is never shown (report export path) must receive the
-    # same fitting as the on-screen view before it is exported: title
-    # within two lines, axis label fitting the plot without
-    # truncation, equal per-file plot widths
+    # same fitting as the on-screen view synchronously before it is
+    # exported — without pumping processEvents() after the call
     getSetting().gen.vert_bar = False
     chart = _histo_chart_multifile(FIT_NAME, 3)
     buf = pyqtGraphPlot2Bytes(chart)
     assert buf is not None
-    # the export resizes the chart to the scene content; let the settle
-    # chain re-converge at the export size
-    for _ in range(5):
-        qapp.processEvents()
+    assert not chart._refitPending
     title = _title_label(chart)
     block = title.item.document().begin()
     assert block.isValid()
@@ -321,3 +331,181 @@ def test_export_applies_on_screen_fitting(qapp):
     assert width > 0 and height > 0
     assert abs(width - chart.width()) <= 1
     assert abs(height - chart.height()) <= 1
+
+
+def test_export_wide_ticks_measured_before_render(qapp):
+    # unshown exports must measure real tick widths (e.g. 12345.7) before
+    # ImageExporter runs, otherwise pyqtgraph drops ticks or collides them
+    # with the axis label on the first paint pass
+    from deps.ChartWidgets import HistoChart, TrendChart
+
+    getSetting().gen.vert_bar = False
+    long_name = FIT_NAME + "_VDD_25C_EXTRA_LONG"
+    vals = [12345.1, 12345.3, 12345.5, 12345.7, 12345.9]
+    payload = {
+        "TestInfo": {
+            fid: {"TEST_NUM": 42, "TEST_NAME": long_name, "LLimit": 12345.0,
+                  "LSpec": 12345.2, "HLimit": 12346.0, "HSpec": 12345.8, "Unit": "uA"}
+            for fid in range(3)
+        },
+        "Data": {
+            fid: {1: {"dutList": [1, 2, 3, 4, 5], "dataList": vals,
+                      "Min": min(vals), "Max": max(vals), "Mean": 12345.5,
+                      "Median": 12345.5, "SDev": 0.3}}
+            for fid in range(3)
+        },
+    }
+
+    hchart = HistoChart()
+    hchart.setData(payload)
+    hbuf = pyqtGraphPlot2Bytes(hchart)
+    assert get_png_size(hbuf) == (800, 480)
+    ax0 = hchart.pitem_list[0].getAxis("left")
+    assert ax0.textWidth > 40
+    assert ax0.width() >= ax0.minimumWidth() - 0.5
+    widths = [v.width() for v in hchart.view_list]
+    assert max(widths) - min(widths) <= 1
+
+    setSettingDefaultSymbol(3)
+    tchart = TrendChart()
+    tchart.setData(payload)
+    tbuf = pyqtGraphPlot2Bytes(tchart)
+    assert get_png_size(tbuf) == (800, 480)
+    tax0 = tchart.pitem_list[0].getAxis("left")
+    assert tax0.textWidth > 40
+    assert tax0.width() >= tax0.minimumWidth() - 0.5
+    twidths = [v.width() for v in tchart.view_list]
+    assert max(twidths) - min(twidths) <= 1
+
+
+def test_export_vertical_histo_label_stays_inside_view(qapp):
+    # vertical histo export: wrapped bottom axis label must be repositioned
+    # inside the 800x480 view (no horizontal overflow past x=800) and all
+    # stacked histograms must have equal heights without bloating upper axes
+    getSetting().gen.vert_bar = True
+    long_name = FIT_NAME + "_VDD_25C_EXTRA_LONG"
+    chart = _histo_chart_multifile(long_name, 3)
+    buf = pyqtGraphPlot2Bytes(chart)
+    w, h = get_png_size(buf)
+    assert (w, h) == (800, 480)
+    ax_last = chart.pitem_list[-1].getAxis("bottom")
+    _assert_axis_label_fits(ax_last, chart.view_list[-1].width())
+    sbr = ax_last.label.sceneBoundingRect()
+    assert sbr.left() >= 0
+    assert sbr.right() <= w + 1
+    assert sbr.bottom() <= h + 1
+    heights = [v.height() for v in chart.view_list]
+    assert max(heights) - min(heights) <= 1
+    # upper plots must not be bloated to match the labelled bottom axis
+    assert chart.pitem_list[0].getAxis("bottom").height() < ax_last.height() / 2
+
+
+def test_multifile_equalization_does_not_bloat_sibling_axes(qapp):
+    # equalizing per-file ViewBoxes via grid column widths keeps sibling
+    # left axes compact/hidden instead of inserting blank gutters
+    getSetting().gen.vert_bar = False
+    hchart = _histo_chart_multifile(FIT_NAME, 3)
+    pyqtGraphPlot2Bytes(hchart)
+    h_widths = [v.width() for v in hchart.view_list]
+    assert max(h_widths) - min(h_widths) <= 1
+    assert hchart.pitem_list[0].getAxis("left").width() > 40
+    assert hchart.pitem_list[1].getAxis("left").width() <= 15
+
+    tchart = _trend_chart_multifile(FIT_NAME, 3)
+    pyqtGraphPlot2Bytes(tchart)
+    t_widths = [v.width() for v in tchart.view_list]
+    assert max(t_widths) - min(t_widths) <= 1
+    assert not tchart.pitem_list[1].getAxis("left").isVisible()
+
+
+def test_export_tall_bin_chart_no_blank_bottom_and_equal_widths(qapp):
+    # a tall BinChart whose minimumHeight grows past 480 must lay out its
+    # full height before export, keep rotated tick labels measured, and
+    # equalize per-file plot widths
+    from deps.ChartWidgets import BinChartGenerator
+
+    getSetting().gen.vert_bar = False
+    n_bins = 25
+    colors = {i: "#3366cc" for i in range(1, n_bins + 1)}
+    getSetting().color.hbin_colors = colors
+    getSetting().color.sbin_colors = colors
+    bcg = BinChartGenerator()
+    bcg.setBinData({
+        "HS": (1, -1),
+        "HBIN": {0: {i: 100 - i for i in range(1, n_bins + 1)},
+                 1: {i: 80 - i for i in range(1, n_bins + 1)}},
+        "SBIN": {0: {i: 100 - i for i in range(1, n_bins + 1)}},
+        "HBIN_Ticks": {i: (i - 1, f"BIN_{i}_LONG") for i in range(1, n_bins + 1)},
+        "SBIN_Ticks": {i: (i - 1, f"BIN_{i}") for i in range(1, n_bins + 1)},
+    })
+    gvm = bcg.genGraphicView(True)
+    buf = pyqtGraphPlot2Bytes(gvm)
+    w, h = get_png_size(buf)
+    assert w == 800
+    assert h == gvm.minimumHeight() > 600
+    assert abs(gvm.centralWidget.height() - h) <= 1
+    assert gvm.pitem_list[0].getAxis("left").textWidth > 50
+    widths = [v.width() for v in gvm.view_list]
+    assert max(widths) - min(widths) <= 1
+
+
+def test_export_wafer_map_long_title_keeps_legend_visible(qapp):
+    # WaferMap with a long wafer ID must wrap the title across all columns
+    # instead of stretching the PNG or squeezing the legend column shut
+    from deps.ChartWidgets import WaferMap
+
+    getSetting().color.sbin_colors = {1: "#00aa00", 2: "#aa0000"}
+    wm = WaferMap()
+    wm.setWaferData({
+        "ID": (0, 0),
+        "Data": {1: {"x": [0, 1, 2], "y": [0, 0, 0]}, 2: {"x": [3], "y": [0]}},
+        "Statistic": {1: ("PASS", 3, 75.0), 2: ("FAIL", 1, 25.0)},
+        "Info": (1.0, "100x100 um", False, False,
+                 "WAFER_LOT_2026_VERY_LONG_WAFER_IDENTIFIER_1234567890_ABCDEF", [-1]),
+        "Bounds": (3, 0, 0, 0),
+    })
+    buf = pyqtGraphPlot2Bytes(wm)
+    w, h = get_png_size(buf)
+    assert (w, h) == (wm.width(), wm.height())
+    assert w <= 800
+    assert wm.titleLabel.itemRect().width() <= w
+    plot_items = [it for it in wm.plotlayout.items if isinstance(it, pg.PlotItem)]
+    assert len(plot_items) == 2
+    assert plot_items[1].width() > 100
+
+
+def test_resize_grow_then_shrink_and_settings_toggle(qapp):
+    # growing and shrinking a shown chart must shrink centralWidget back
+    # cleanly, and toggling vert_bar globally must not break an existing
+    # chart's orientation
+    getSetting().gen.vert_bar = False
+    chart = _histo_chart_multifile(FIT_NAME, 3)
+    chart.resize(800, 480)
+    chart.show()
+    qapp.processEvents()
+    getSetting().gen.vert_bar = True
+    chart.resize(1400, 700)
+    qapp.processEvents()
+    wide = [v.width() for v in chart.view_list]
+    assert max(wide) - min(wide) <= 1
+    chart.resize(800, 480)
+    qapp.processEvents()
+    back = [v.width() for v in chart.view_list]
+    assert max(back) - min(back) <= 1
+    assert abs(chart.centralWidget.width() - 800) <= 1
+
+
+def test_html_special_chars_and_empty_unit_preserved(qapp):
+    # STDF test names containing <, >, & must not be stripped as HTML tags,
+    # and empty units must still display the axis label text
+    getSetting().gen.vert_bar = False
+    raw_name = "VDD_CORE < 1.2V & IDDQ > 10uA"
+    hchart = _histo_chart_multifile(raw_name, 1, unit="")
+    pyqtGraphPlot2Bytes(hchart)
+    assert raw_name in hchart.titleLabel.item.toPlainText()
+    assert raw_name in hchart.pitem_list[0].getAxis("left").label.toPlainText()
+
+    tchart = _trend_chart_multifile(raw_name, 1, unit="")
+    pyqtGraphPlot2Bytes(tchart)
+    assert raw_name in tchart.titleLabel.item.toPlainText()
+    assert "Test Value" in tchart.pitem_list[0].getAxis("left").label.toPlainText()
