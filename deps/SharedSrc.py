@@ -11,7 +11,7 @@
 # <<licensetext>>
 #
 
-import io, os, sys, logging, datetime
+import io, math, os, sys, logging, datetime
 import subprocess, platform
 import numpy as np
 import tomlkit, tomllib
@@ -805,7 +805,26 @@ def get_png_size(image: io.BytesIO):
 
 def pyqtGraphPlot2Bytes(chart) -> io.BytesIO:
     if isinstance(chart, pg.GraphicsView):
-        exp = ImageExporter(chart.sceneObj)
+        scene = chart.sceneObj
+        if hasattr(chart, "prepareExport"):
+            # report charts are never shown, so run on-screen fitting
+            # (title, axis labels, equal per-file plots) and tick-text
+            # measurement synchronously before exporting
+            chart.prepareExport()
+        else:
+            # pyqtgraph's ImageExporter targets the view's viewport
+            # (Exporter.getTargetRect returns the view widget's rect for
+            # a scene target). Ensure the view and its central range
+            # cover the full scene content before exporting.
+            sr = scene.sceneRect()
+            w = max(chart.width(), chart.minimumWidth(), math.ceil(sr.width()))
+            h = max(chart.height(), chart.minimumHeight(), math.ceil(sr.height()))
+            if w > 0 and h > 0:
+                chart.resize(w, h)
+                rect = QtCore.QRectF(0, 0, w, h)
+                chart.setRange(rect, padding=0, disableAutoPixel=False)
+                scene.setSceneRect(rect)
+        exp = ImageExporter(scene)
         img: QtGui.QImage = exp.export(toBytes=True)
         # use bytearray to store data
         ba = QtCore.QByteArray()
