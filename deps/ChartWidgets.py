@@ -1229,11 +1229,16 @@ class HistoChart(TrendChart):
             view.setFileID(fid)
             # plotitem setup; the value axis keeps its (wrapped) label
             # lines centered across pyqtgraph's label rebuilds and
-            # triggers plot re-equalization when tick sizes change
+            # triggers plot re-equalization when tick sizes change.
+            # In vertical mode the left (tick-only) axis sets the view
+            # width the bottom-axis label must fit, so it notifies too:
+            # its width changes once the tick texts are measured on
+            # paint, and the label must be re-fit at the final width.
             valueAxis = "bottom" if isVertical else "left"
             pitem = pg.PlotItem(
                 viewBox=view,
-                axisItems={valueAxis: AxisItemCenterLabel(valueAxis, onSizeChanged=self._scheduleRefit)})
+                axisItems={name: AxisItemCenterLabel(name, onSizeChanged=self._scheduleRefit)
+                           for name in ("left", valueAxis)})
             pitem.addLegend((0, 1), labelTextSize="12pt")
             # iterate site data and draw in a same plot item
             # if mean and median is enabled, draw them as well
@@ -1379,6 +1384,13 @@ class HistoChart(TrendChart):
             return
         self._inFit = True
         try:
+            # an axis may have grown its reserved size since the last
+            # layout pass (tick texts are measured on paint); activate
+            # the per-plot layouts first, then the grid, so the view
+            # dimension read below is the final one the label must fit
+            for pitem in self.pitem_list:
+                pitem.layout.activate()
+            self.plotlayout.layout.activate()
             if self._isVertical:
                 axis = self.pitem_list[-1].getAxis("bottom")
                 maxLen = self.view_list[-1].width()
@@ -1548,8 +1560,7 @@ class AxisItemRotText(pg.AxisItem):
         #  unrotated width measured by generateDrawSpecs, or its
         #  boundingRect check drops wider tick labels on the next pass)
         if self.orientation in ['left', 'right']:
-            if max_width > self.textWidth:
-                self.textWidth = max_width
+            self.textWidth = max(self.textWidth, max_width)
             # not sure why ticks will be hidden if enabled,
             # but it doesn't matter, original width will always
             # larger than rotated, visually: more spaces.
