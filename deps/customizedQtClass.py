@@ -155,6 +155,7 @@ class DutSortFilter(FileFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent, fileIdColumn=DutTableColIndex.FileID)
         self.hsFilterString = QtCore.QRegularExpression(r".*")
+        self.excludedDuts: dict[int, set[int]] | None = None
         
     
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -208,6 +209,15 @@ class DutSortFilter(FileFilterProxyModel):
         self.invalidateFilter()
 
     
+    def setExcludedDuts(self, excluded_duts: dict[int, set[int]] | None):
+        '''
+        Hide superseded `(fid, dutIndex)` rows when Latest Only is enabled;
+        ``None`` disables the exclusion filter.
+        '''
+        self.excludedDuts = excluded_duts
+        self.invalidateFilter()
+
+    
     def filterAcceptsRow(self, source_row: int, source_parent: QtCore.QModelIndex) -> bool:
         hsIndex = self.sourceModel().index(source_row, DutTableColIndex.HeadSite, source_parent)
         
@@ -215,6 +225,14 @@ class DutSortFilter(FileFilterProxyModel):
         
         if not hsMatched:
             return False
+
+        if self.excludedDuts:
+            fidIndex = self.sourceModel().index(source_row, DutTableColIndex.FileID, source_parent)
+            dutIndex = self.sourceModel().index(source_row, DutTableColIndex.DutIndex, source_parent)
+            fid = int(self.sourceModel().data(fidIndex, Qt.ItemDataRole.DisplayRole))
+            dut = int(self.sourceModel().data(dutIndex, Qt.ItemDataRole.DisplayRole))
+            if dut in self.excludedDuts.get(fid, ()):
+                return False
         
         return super().filterAcceptsRow(source_row, source_parent)
     
