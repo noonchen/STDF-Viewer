@@ -18,11 +18,11 @@ import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PyQt5 import QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtSql, QtWidgets
 
-from deps.customizedQtClass import DutSortFilter
+from deps.customizedQtClass import ColorSqlQueryModel, DutSortFilter
 from deps.DataInterface import DataInterface, apply_dut_exclusion
-from deps.SharedSrc import REC
+from deps.SharedSrc import DUT_SUMMARY_QUERY, FAIL_DUT_COLOR, OVRD_DUT_COLOR, REC
 from deps.ui.stdfViewer_MainWindows import Ui_MainWindow
 
 # Minimal schema subset matching deps/rust_stdf_helper/src/database/schema.rs.
@@ -484,6 +484,184 @@ class TestDataInterfaceLatestOnly:
         finally:
             di.close()
 
+    def test_keep_all_rr_mode_recovers_superseded_runs_across_all_views(self, tmp_path):
+        """Issue #207: Keep All (R&R) keeps all single-file Supersede=1 runs everywhere."""
+
+        def populate(conn: sqlite3.Connection):
+            conn.execute("INSERT INTO File_List VALUES (0, 0, '/tmp/rr_study.stdf', '', '', '', '')")
+            conn.executemany(
+                "INSERT INTO File_Info VALUES (0, 0, ?, ?)",
+                [
+                    ("BYTE_ORD", "Little endian"),
+                    ("FINISH_T", "2026-01-01 10:00:00 (UTC+00:00)"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO Bin_Info VALUES (0, ?, ?, ?, ?)",
+                [
+                    ("H", 1, "PASS", "P"),
+                    ("H", 2, "FAIL", "F"),
+                    ("S", 1, "PASS_S", "P"),
+                    ("S", 2, "FAIL_S", "F"),
+                ],
+            )
+            # 4 repeated runs of SN1: runs 1-3 STDF-superseded (run 1 failed 0x09, runs 2-3 passed 0x01),
+            # run 4 active pass (0x00).
+            conn.executemany(
+                "INSERT INTO Dut_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (0, 1, 0, 1, 2, 10, "SN1", "", 2, 2, 0x09, None, None, None, 1),
+                    (0, 1, 0, 2, 2, 10, "SN1", "", 1, 1, 0x01, None, None, None, 1),
+                    (0, 1, 0, 3, 2, 10, "SN1", "", 1, 1, 0x01, None, None, None, 1),
+                    (0, 1, 0, 4, 2, 10, "SN1", "", 1, 1, 0x00, None, None, None, 0),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO Test_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (0, 1, 100, int(REC.PTR), "VDD", 0, 0.5, 2.0, "V", 0, 0, 0, 0, None, None, "", ""),
+                    (0, 2, 200, int(REC.PTR), "IDD", 0, 0.0, 5.0, "mA", 0, 0, 0, 0, None, None, "", ""),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO PTR_Data VALUES (?, ?, ?, ?)",
+                [
+                    # Test 100 ran on all 4 runs (run 1 failed)
+                    (1, 1, 9.9, 0x88),
+                    (2, 1, 1.1, 0),
+                    (3, 1, 1.2, 0),
+                    (4, 1, 1.3, 0),
+                    # Test 200 only executed on runs 2 and 4 (verifies untested runs stay dropped)
+                    (2, 2, 2.5, 0),
+                    (4, 2, 2.7, 0),
+                ],
+            )
+
+        di = _create_db(str(tmp_path / "rr_mode.db"), populate)
+        try:
+            vdd = (100, 0, "VDD")
+            idd = (200, 0, "IDD")
+
+            # --- Default mode: only run 4 visible, 3 superseded ---
+            default_meta = di.getFileMetaData()
+            assert _meta_row(default_meta, "DUTs Tested: ") == ["4"]
+            assert _meta_row(default_meta, "DUTs Passed: ") == ["1"]
+            assert _meta_row(default_meta, "DUTs Failed: ") == ["0"]
+            assert _meta_row(default_meta, "DUTs Superseded: ") == ["3"]
+            default_trend = di.getTrendChartData(vdd, 1, [-1], [0])
+            assert default_trend["Data"][0][-1]["dutList"].tolist() == [4]
+
+            # --- Keep All (R&R) mode: all 4 runs visible, 0 superseded ---
+            rr_meta = di.getFileMetaData(include_superseded=True)
+            assert _meta_row(rr_meta, "DUTs Tested: ") == ["4"]
+            assert _meta_row(rr_meta, "DUTs Passed: ") == ["3"]
+            assert _meta_row(rr_meta, "DUTs Failed: ") == ["1"]
+            assert _meta_row(rr_meta, "DUTs Superseded: ") == ["0"]
+            assert _meta_row(rr_meta, "Yield: ") == ["75.00%"]
+
+            rr_trend = di.getTrendChartData(vdd, 1, [-1], [0], include_superseded=True)
+            assert rr_trend["Data"][0][-1]["dutList"].tolist() == [1, 2, 3, 4]
+            assert rr_trend["Data"][0][-1]["dataList"].tolist() == pytest.approx(
+                [9.9, 1.1, 1.2, 1.3], abs=1e-5
+            )
+
+            # Untested DUTs (1, 3) on test 200 are NOT included as NaN placeholders
+            rr_idd = di.getTrendChartData(idd, 1, [-1], [0], include_superseded=True)
+            assert rr_idd["Data"][0][-1]["dutList"].tolist() == [2, 4]
+            assert rr_idd["Data"][0][-1]["dataList"].tolist() == pytest.approx([2.5, 2.7], abs=1e-5)
+
+            rr_stats = di.getTestStatistics([vdd], [1], [-1], [0], include_superseded=True)
+            fail_col = rr_stats["HHeader"].index("Fail Num")
+            max_col = rr_stats["HHeader"].index("Max")
+            assert rr_stats["Rows"][0][fail_col] == "1"
+            assert float(rr_stats["Rows"][0][max_col]) == pytest.approx(9.9, abs=1e-3)
+
+            rr_table = di.getTestDataTableContent([vdd], [1], [-1], [0], include_superseded=True)
+            assert rr_table["VHeader"] == ["File0 #1", "File0 #2", "File0 #3", "File0 #4"]
+            assert rr_table["dutInfo"][0][1][-1] == "Failed - 0x09"
+            assert rr_table["dutInfo"][0][2][-1] == "Pass - 0x01"
+
+            rr_bins = di.getBinChartData(1, -1, [0], include_superseded=True)
+            assert rr_bins["HBIN"] == {0: {1: 3, 2: 1}}
+            rr_bin_stats = di.getBinStatistics([1], [-1], [0], include_superseded=True)
+            hbin_cells = [c[0] for c in rr_bin_stats["Rows"][0]]
+            assert "Yield: 75.00%" in hbin_cells
+            assert "Pass: 3" in hbin_cells
+            assert "Failed: 1" in hbin_cells
+            assert "Superseded: 0" in hbin_cells
+
+            assert di.checkTestPassFail(vdd, selectFiles=[0], include_superseded=True) is False
+            assert di.checkTestPassFail(vdd) is True  # TSR baseline uncorrupted
+        finally:
+            di.close()
+
+    def test_wafer_xy_matching_partial_retest_e2e(self, tmp_path):
+        """Partial wafer retest where prober resets PART_ID: (WAFER_ID, X, Y) wins."""
+
+        def populate(conn: sqlite3.Connection):
+            conn.executemany(
+                "INSERT INTO File_List VALUES (?, ?, ?, '', '', '', '')",
+                [
+                    (0, 0, "/tmp/w01_pass1.stdf"),
+                    (1, 0, "/tmp/w01_pass2_retest.stdf"),
+                    (2, 0, "/tmp/w02_pass1.stdf"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO File_Info VALUES (?, ?, ?, ?)",
+                [
+                    (0, 0, "BYTE_ORD", "Little endian"),
+                    (0, 0, "FINISH_T", "2026-01-01 10:00:00 (UTC+00:00)"),
+                    (1, 0, "BYTE_ORD", "Little endian"),
+                    (1, 0, "FINISH_T", "2026-01-02 10:00:00 (UTC+00:00)"),
+                    (2, 0, "BYTE_ORD", "Little endian"),
+                    (2, 0, "FINISH_T", "2026-01-03 10:00:00 (UTC+00:00)"),
+                ],
+            )
+            conn.executemany(
+                "INSERT INTO Wafer_Info VALUES (?, ?, ?, 0, 0, 0, 0, 0, ?, '', '', '', '', '')",
+                [(0, 1, 1, "W01"), (1, 1, 1, "W01"), (2, 1, 1, "W02")],
+            )
+            for fid in (0, 1, 2):
+                conn.executemany(
+                    "INSERT INTO Bin_Info VALUES (?, ?, ?, ?, ?)",
+                    [(fid, "H", 1, "PASS", "P"), (fid, "H", 2, "FAIL", "F"),
+                     (fid, "S", 1, "PASS_S", "P"), (fid, "S", 2, "FAIL_S", "F")],
+                )
+            conn.executemany(
+                "INSERT INTO Dut_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    # W01 pass 1: (0,0) PART_ID="1" Pass, (5,12) PART_ID="42" Fail
+                    (0, 1, 0, 1, 1, 10, "1", "", 1, 1, 0, 1, 0, 0, 0),
+                    (0, 1, 0, 2, 1, 10, "42", "", 2, 2, 8, 1, 5, 12, 0),
+                    # W01 pass 2: retest of (5,12) with prober-reset PART_ID="1" Pass
+                    (1, 1, 0, 1, 1, 10, "1", "", 1, 1, 0, 1, 5, 12, 0),
+                    # W02 pass 1: same (5,12) on different wafer W02 Fail
+                    (2, 1, 0, 1, 1, 10, "1", "", 2, 2, 8, 1, 5, 12, 0),
+                ],
+            )
+
+        di = _create_db(str(tmp_path / "wafer_xy_retest.db"), populate)
+        try:
+            di.setMergeMode(False)
+            excl_xy = di.getLatestOnlyExclusions([0, 1, 2], match_wafer_xy=True)
+            # Drops W01 pass 1's (5, 12) (dut 2), keeps (0, 0) (dut 1) AND W02's (5, 12)
+            assert excl_xy == {0: {2}}
+
+            meta = di.getFileMetaData(dut_exclusion=excl_xy)
+            assert _meta_row(meta, "DUTs Passed: ") == ["1", "1", "0"]
+            assert _meta_row(meta, "DUTs Failed: ") == ["0", "0", "1"]
+            assert _meta_row(meta, "DUTs Superseded: ") == ["1", "0", "0"]
+
+            stacked = di.getWaferMapData(
+                (-1, -1, "Stacked Wafer Map"), [-1], [0, 1, 2], dut_exclusion=excl_xy
+            )
+            assert set(stacked["Data"].keys()) == {0, 1}
+            assert stacked["Data"][1]["x"].tolist() == [5]
+            assert stacked["Data"][1]["y"].tolist() == [12]
+        finally:
+            di.close()
+
     def test_apply_dut_exclusion_tolerates_empty_mpr_arrays(self):
         td = {
             "dutList": np.array([1, 2], dtype=np.uint64),
@@ -500,7 +678,7 @@ class TestDataInterfaceLatestOnly:
 
 
 class TestQtDutSelectionUiAndFilter:
-    def test_main_window_has_dut_selection_tab_and_default_off_checkbox(self, qapp):
+    def test_main_window_has_dut_selection_tab_with_three_modes_and_xy_checkbox(self, qapp):
         del qapp
         win = QtWidgets.QMainWindow()
         ui = Ui_MainWindow()
@@ -509,9 +687,71 @@ class TestQtDutSelectionUiAndFilter:
         tabs = ui.site_head_selection
         tab_titles = [tabs.tabText(i) for i in range(tabs.count())]
         assert tab_titles == ["Site Selection", "Test Head Selection", "DUT Selection"]
-        assert ui.latestOnly_cb.text() == "Latest Only"
-        assert ui.latestOnly_cb.isChecked() is False
+        assert ui.supersedeDefault_rb.text() == "Default"
+        assert ui.supersedeDefault_rb.isChecked() is True
+        assert ui.supersedeLatest_rb.text() == "Latest Only"
+        assert ui.supersedeLatest_rb.isChecked() is False
+        assert ui.supersedeKeepAll_rb.text() == "Keep All (R&R)"
+        assert ui.supersedeKeepAll_rb.isChecked() is False
+        assert ui.matchWaferXY_cb.text() == "Match wafer dies by (X, Y)"
+        assert ui.matchWaferXY_cb.isChecked() is False
+        assert ui.matchWaferXY_cb.isEnabled() is False
+        assert ui.matchWaferXY_cb.testAttribute(QtCore.Qt.WA_AlwaysShowToolTips) is True
+        # Every control and the DUT Selection tab header carry explanatory tooltips
+        assert tabs.tabToolTip(2)
+        for widget in (
+            ui.supersedeDefault_rb,
+            ui.supersedeLatest_rb,
+            ui.supersedeKeepAll_rb,
+            ui.matchWaferXY_cb,
+        ):
+            assert widget.toolTip()
         win.deleteLater()
+
+    def test_color_sql_query_model_decodes_superseded_rows_in_keep_all_mode(self, qapp, tmp_path):
+        del qapp
+        db_path = str(tmp_path / "color_model.db")
+        conn = sqlite3.connect(db_path)
+        conn.executescript(_SCHEMA_SQL)
+        conn.execute("INSERT INTO File_List VALUES (0, 0, '/tmp/rr.stdf', '', '', '', '')")
+        conn.executemany(
+            "INSERT INTO Dut_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (0, 1, 0, 1, 1, 10, "SN1", "", 2, 2, 0x09, None, None, None, 1),
+                (0, 1, 0, 2, 1, 10, "SN1", "", 1, 1, 0x01, None, None, None, 1),
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+        conn_name = "test_keep_all_color_model"
+        db = QtSql.QSqlDatabase.addDatabase("QSQLITE", conn_name)
+        db.setDatabaseName(db_path)
+        assert db.open()
+        try:
+            model = ColorSqlQueryModel(None)
+            model.setQuery(QtSql.QSqlQuery(DUT_SUMMARY_QUERY, db))
+            flag_col = model.columnCount() - 1
+
+            # Default mode: Superseded text + gray background
+            assert model.data(model.index(0, flag_col), QtCore.Qt.ItemDataRole.DisplayRole) == "Superseded - 0x09"
+            assert model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.BackgroundColorRole) == QtGui.QColor(OVRD_DUT_COLOR)
+
+            # Keep All (R&R) mode: decoded Failed (red) and Pass (no fill)
+            model.setKeepAllSuperseded(True)
+            assert model.data(model.index(0, flag_col), QtCore.Qt.ItemDataRole.DisplayRole) == "Failed - 0x09"
+            assert model.data(model.index(0, 0), QtCore.Qt.ItemDataRole.BackgroundColorRole) == QtGui.QColor(FAIL_DUT_COLOR)
+            assert model.data(model.index(1, flag_col), QtCore.Qt.ItemDataRole.DisplayRole) == "Pass - 0x01"
+            assert model.data(model.index(1, 0), QtCore.Qt.ItemDataRole.BackgroundColorRole) is None
+
+            # Turning back OFF restores Superseded rendering
+            model.setKeepAllSuperseded(False)
+            assert model.data(model.index(0, flag_col), QtCore.Qt.ItemDataRole.DisplayRole) == "Superseded - 0x09"
+        finally:
+            model.clear()
+            db.close()
+            del db
+            QtSql.QSqlDatabase.removeDatabase(conn_name)
 
     def test_dut_sort_filter_hides_and_restores_excluded_duts(self, qapp):
         del qapp

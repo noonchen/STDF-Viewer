@@ -186,7 +186,7 @@ class Ui_MainWindow(object):
         sizePolicy.setVerticalStretch(10)
         sizePolicy.setHeightForWidth(self.site_head_selection.sizePolicy().hasHeightForWidth())
         self.site_head_selection.setSizePolicy(sizePolicy)
-        self.site_head_selection.setMaximumSize(QtCore.QSize(16777215, 81))
+        self.site_head_selection.setMaximumSize(QtCore.QSize(16777215, 110))
         self.site_head_selection.setTabShape(QtWidgets.QTabWidget.Triangular)
         self.site_head_selection.setObjectName("site_head_selection")
         self.site_selection_tab = QtWidgets.QWidget()
@@ -304,10 +304,24 @@ class Ui_MainWindow(object):
         self.gridLayout_dut_select.setContentsMargins(0, 0, 0, 0)
         self.gridLayout_dut_select.setSpacing(10)
         self.gridLayout_dut_select.setObjectName("gridLayout_dut_select")
-        self.latestOnly_cb = QtWidgets.QCheckBox(self.dut_selection_tab)
-        self.latestOnly_cb.setChecked(False)
-        self.latestOnly_cb.setObjectName("latestOnly_cb")
-        self.gridLayout_dut_select.addWidget(self.latestOnly_cb, 0, 0, 1, 1)
+        self.supersedeDefault_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeDefault_rb.setChecked(True)
+        self.supersedeDefault_rb.setObjectName("supersedeDefault_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeDefault_rb, 0, 0, 1, 1)
+        self.supersedeLatest_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeLatest_rb.setChecked(False)
+        self.supersedeLatest_rb.setObjectName("supersedeLatest_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeLatest_rb, 0, 1, 1, 1)
+        self.supersedeKeepAll_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeKeepAll_rb.setChecked(False)
+        self.supersedeKeepAll_rb.setObjectName("supersedeKeepAll_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeKeepAll_rb, 0, 2, 1, 1)
+        self.matchWaferXY_cb = QtWidgets.QCheckBox(self.dut_selection_tab)
+        self.matchWaferXY_cb.setChecked(False)
+        self.matchWaferXY_cb.setEnabled(False)
+        self.matchWaferXY_cb.setAttribute(QtCore.Qt.WA_AlwaysShowToolTips, True)
+        self.matchWaferXY_cb.setObjectName("matchWaferXY_cb")
+        self.gridLayout_dut_select.addWidget(self.matchWaferXY_cb, 1, 0, 1, 3)
         self.horizontalLayout_dut_hspacer.addLayout(self.gridLayout_dut_select)
         spacerItem_dut_h = QtWidgets.QSpacerItem(30, 20, QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum)
         self.horizontalLayout_dut_hspacer.addItem(spacerItem_dut_h)
@@ -697,9 +711,50 @@ class Ui_MainWindow(object):
         self.cancelAll.setText(_translate("MainWindow", "✕ All"))
         self.site_head_selection.setTabText(self.site_head_selection.indexOf(self.site_selection_tab), _translate("MainWindow", "Site Selection"))
         self.site_head_selection.setTabText(self.site_head_selection.indexOf(self.head_selection_tab), _translate("MainWindow", "Test Head Selection"))
-        self.site_head_selection.setTabText(self.site_head_selection.indexOf(self.dut_selection_tab), _translate("MainWindow", "DUT Selection"))
-        self.latestOnly_cb.setText(_translate("MainWindow", "Latest Only"))
-        self.latestOnly_cb.setToolTip(_translate("MainWindow", "Keep only the latest occurrence per (WAFER_ID, PART_ID) across opened or merged files"))
+        dut_tab_idx = self.site_head_selection.indexOf(self.dut_selection_tab)
+        self.site_head_selection.setTabText(dut_tab_idx, _translate("MainWindow", "DUT Selection"))
+        self.site_head_selection.setTabToolTip(
+            dut_tab_idx,
+            _translate(
+                "MainWindow",
+                "Control how repeated DUT measurements (retests / R&R runs) are selected across opened or merged files",
+            ),
+        )
+        self.supersedeDefault_rb.setText(_translate("MainWindow", "Default"))
+        self.supersedeDefault_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Standard STDF behavior: only supersede repeated runs flagged by PRR.PART_FLG within a single file.\n"
+                "All occurrences across multiple files remain visible.",
+            )
+        )
+        self.supersedeLatest_rb.setText(_translate("MainWindow", "Latest Only"))
+        self.supersedeLatest_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only the latest measurement per (WAFER_ID, PART_ID) across opened or merged files.\n"
+                "• Merged files: last occurrence in merge order wins.\n"
+                "• Opened files: latest timestamp (FINISH_T / START_T) wins.\n"
+                "• Different wafers keep their own DUTs; no-wafer files match by PART_ID.",
+            )
+        )
+        self.supersedeKeepAll_rb.setText(_translate("MainWindow", "Keep All (R&R)"))
+        self.supersedeKeepAll_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Repeatability & Reproducibility (R&R / GRR) mode: keep every test run of the same PART_ID,\n"
+                "ignoring single-file STDF supersede flags and showing each run's original Pass/Fail status.",
+            )
+        )
+        self.matchWaferXY_cb.setText(_translate("MainWindow", "Match wafer dies by (X, Y)"))
+        self.matchWaferXY_cb.setToolTip(
+            _translate(
+                "MainWindow",
+                "In Latest Only mode, match wafer dies by (WAFER_ID, X, Y) instead of (WAFER_ID, PART_ID).\n"
+                "Use this for partial wafer retests where the prober resets PART_ID numbering or leaves PART_ID blank.\n"
+                "Non-wafer DUTs without (X, Y) coordinates still match by PART_ID.",
+            )
+        )
         self.infoBox.setItemText(self.infoBox.indexOf(self.fileInfoPage), _translate("MainWindow", "File Info"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.dutInfoPage), _translate("MainWindow", "DUT Summary"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.rawDataPage), _translate("MainWindow", "Test Summary"))

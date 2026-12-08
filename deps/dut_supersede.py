@@ -1,17 +1,21 @@
-"""Multi-file, wafer-aware "Latest Only" DUT supersede engine (issue #208).
+"""Multi-file, wafer-aware DUT supersede engine (issues #207 & #208).
 
-Pure-Python, Qt-free logic used by `DataInterface` when the user enables the
-"Latest Only" toggle in the "DUT Selection" tab:
+Pure-Python, Qt-free logic used by `DataInterface` for the 3-way supersede
+mode in the "DUT Selection" tab:
 
-- **Merge utility loads**: merge order is authoritative (`rank = fid`, and
-  within a single merged `Fid` the ascending `DUTIndex` order is the merge
-  order — no timestamp re-ordering).
-- **Open button loads**: file completion timestamp (`MRR.FINISH_T`, falling
-  back to `MIR.START_T`, tie-broken by `Fid`) determines which run is latest.
-- **Wafer-aware matching**: keys are `(WAFER_ID, PART_ID)` (case-sensitive).
-  Same `PART_ID` on two different wafers stays distinct; no-wafer DUTs
-  (`None`/`""`) share the bare-`PART_ID` bucket `("", PART_ID)`. Empty or
-  missing `PART_ID`s are never cross-superseded.
+- **Default**: current STDF `PART_FLG` single-file supersede.
+- **Latest Only** (#208): wafer-aware multi-file supersede:
+  - *Merge utility loads*: merge order is authoritative (`rank = fid`, and
+    within a single merged `Fid` ascending `DUTIndex` is the merge order).
+  - *Open button loads*: file completion timestamp (`MRR.FINISH_T`, falling
+    back to `MIR.START_T`, tie-broken by `Fid`) determines which run is latest.
+  - *Wafer-aware matching*: keys on `(WAFER_ID, PART_ID)` by default, or
+    `(WAFER_ID, X, Y)` for coordinate-bearing wafer dies when
+    `match_wafer_xy=True` (handling partial wafer retests where probers reset
+    `PART_ID` numbering).
+- **Keep All (R&R)** (#207): ignores single-file `Supersede=1` flags and
+  restores each run's true Pass/Failed/Unknown status from its raw
+  `PRR.PART_FLG` byte so repeated measurements stay visible for R&R / GRR.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
+from enum import StrEnum
 from typing import Any
 
 import numpy as np
@@ -27,10 +32,19 @@ import numpy as np
 _HEAD_SITE_RE = re.compile(r"Head\s+(-?\d+)\s+-\s+Site\s+(-?\d+)")
 _BIN_RE = re.compile(r"^Bin\s+(-?\d+)$")
 _XY_RE = re.compile(r"^\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)$")
+_HEX_FLAG_RE = re.compile(r"0x([0-9a-fA-F]+)\s*$")
 _STDF_TS_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})\s*\(UTC([+-])(\d{1,2})(?::?(\d{2}))?\)$"
 )
 _PLAIN_DT_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})$")
+
+
+class SupersedeMode(StrEnum):
+    """DUT supersede policy selected in the DUT Selection tab."""
+
+    DEFAULT = "default"
+    LATEST_ONLY = "latest"
+    KEEP_ALL = "keep_all"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +64,7 @@ class DutRecord:
     y: int | None
     status: str  # "Pass" | "Failed" | "Unknown" | "Superseded"
     stdf_superseded: bool
+    raw_status: str = "Unknown"  # "Pass" | "Failed" | "Unknown" (decoded from PRR.PART_FLG)
 
 
 def normalize_stdf_timestamp(value: str | None) -> str:
@@ -170,16 +185,44 @@ def _parse_xy(value: Any) -> tuple[int | None, int | None]:
     return None, None
 
 
-def _parse_status(value: Any) -> tuple[str, bool]:
+def _status_from_part_flg(flag: int) -> str:
+    """Classify Pass/Failed/Unknown from raw `PRR.PART_FLG` bits 3 and 4."""
+    if flag & 24 == 0:
+        return "Pass"
+    if flag & 24 == 8:
+        return "Failed"
+    return "Unknown"
+
+
+def resolve_superseded_flag_text(value: Any) -> Any:
+    """Rewrite `"Superseded - 0xNN"` to its true `"Pass|Failed|Unknown - 0xNN"` status.
+
+    Used in Keep All (R&R) mode so previously superseded runs show their real
+    Pass/Fail/Unknown result decoded from the `PRR.PART_FLG` hex byte.
+    Non-superseded values are returned unchanged.
+    """
+    if not isinstance(value, str) or not value.startswith("Superseded"):
+        return value
+    match = _HEX_FLAG_RE.search(value)
+    if not match:
+        return value
+    flag = int(match.group(1), 16)
+    status = _status_from_part_flg(flag)
+    return f"{status} - 0x{match.group(1)}"
+
+
+def _parse_status(value: Any) -> tuple[str, bool, str]:
     if not isinstance(value, str) or not value:
-        return "Unknown", False
+        return "Unknown", False, "Unknown"
     if value.startswith("Superseded"):
-        return "Superseded", True
+        match = _HEX_FLAG_RE.search(value)
+        raw_status = _status_from_part_flg(int(match.group(1), 16)) if match else "Unknown"
+        return "Superseded", True, raw_status
     if value.startswith("Pass"):
-        return "Pass", False
+        return "Pass", False, "Pass"
     if value.startswith("Fail"):
-        return "Failed", False
-    return "Unknown", False
+        return "Failed", False, "Failed"
+    return "Unknown", False, "Unknown"
 
 
 def parse_dut_record(
@@ -197,7 +240,7 @@ def parse_dut_record(
     raw_wafer_id = info[8] if len(info) > 8 else None
     wafer_id = str(raw_wafer_id) if raw_wafer_id else None
     x, y = _parse_xy(info[9] if len(info) > 9 else None)
-    status, stdf_superseded = _parse_status(info[10] if len(info) > 10 else None)
+    status, stdf_superseded, raw_status = _parse_status(info[10] if len(info) > 10 else None)
     return DutRecord(
         fid=int(fid),
         dut_index=int(dut_index),
@@ -212,6 +255,7 @@ def parse_dut_record(
         y=y,
         status=status,
         stdf_superseded=stdf_superseded,
+        raw_status=raw_status,
     )
 
 
@@ -261,33 +305,47 @@ def build_dut_records(
     return records_by_fid
 
 
+def _match_key(rec: DutRecord, match_wafer_xy: bool) -> tuple[Any, ...] | None:
+    wafer_key = rec.wafer_id or ""
+    if match_wafer_xy and rec.x is not None and rec.y is not None:
+        return ("xy", wafer_key, rec.x, rec.y)
+    if rec.part_id:
+        return ("pid", wafer_key, rec.part_id)
+    return None
+
+
 def compute_latest_only_exclusions(
     records_by_fid: Mapping[int, Sequence[DutRecord]],
     selected_fids: Iterable[int],
     fid_ranks: Mapping[int, int] | None = None,
+    match_wafer_xy: bool = False,
 ) -> dict[int, set[int]]:
     """Return `{fid: {excluded_dut_index, ...}}` for wafer-aware Latest Only mode.
 
     Within `selected_fids` (across all heads and sites):
     - Every STDF-superseded record (`stdf_superseded=True`) is always excluded.
-    - Non-STDF-superseded records with a non-empty `part_id` are bucketed by
-      `(wafer_id or "", part_id)` and ordered by `(fid_rank, dut_index)`. Every
-      occurrence except the strictly latest one is added to the exclusion map.
-    - Empty/None `part_id` records are never cross-superseded.
+    - Non-STDF-superseded records are bucketed by `(WAFER_ID, PART_ID)` by
+      default, or `(WAFER_ID, X, Y)` when `match_wafer_xy=True` and `(X, Y)`
+      coordinates are present (falling back to `(WAFER_ID, PART_ID)` for
+      non-coordinate DUTs). Every occurrence except the strictly latest one in
+      `(fid_rank, dut_index)` order is added to the exclusion map.
+    - Records with no matching key (empty/None `part_id` and no `(X, Y)` under
+      `match_wafer_xy`) are never cross-superseded.
     """
     selected = set(selected_fids)
     ranks = fid_ranks or {}
     excluded: dict[int, set[int]] = {}
-    buckets: dict[tuple[str, str], list[tuple[int, int, int]]] = {}
+    buckets: dict[tuple[Any, ...], list[tuple[int, int, int]]] = {}
 
     for fid in selected:
         rank = ranks.get(fid, fid)
         for rec in records_by_fid.get(fid, ()):
             if rec.stdf_superseded:
                 excluded.setdefault(fid, set()).add(rec.dut_index)
-            elif rec.part_id:
-                key = (rec.wafer_id or "", rec.part_id)
-                buckets.setdefault(key, []).append((rank, rec.dut_index, fid))
+            else:
+                key = _match_key(rec, match_wafer_xy)
+                if key is not None:
+                    buckets.setdefault(key, []).append((rank, rec.dut_index, fid))
 
     for occurrences in buckets.values():
         if len(occurrences) <= 1:
@@ -299,16 +357,27 @@ def compute_latest_only_exclusions(
     return excluded
 
 
-def _is_superseded(rec: DutRecord, dut_exclusion: Mapping[int, set[int]]) -> bool:
-    return rec.stdf_superseded or rec.dut_index in dut_exclusion.get(rec.fid, ())
+def _is_superseded(
+    rec: DutRecord,
+    dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
+) -> bool:
+    if rec.dut_index in dut_exclusion.get(rec.fid, ()):
+        return True
+    return False if include_superseded else rec.stdf_superseded
+
+
+def _effective_status(rec: DutRecord, include_superseded: bool = False) -> str:
+    return rec.raw_status if include_superseded else rec.status
 
 
 def compute_dut_counts(
     records_by_fid: Mapping[int, Sequence[DutRecord]],
     num_files: int,
     dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
 ) -> dict[str, list[int]]:
-    """Recompute `getDUTCountDict()` with `dut_exclusion` applied."""
+    """Recompute `getDUTCountDict()` with `dut_exclusion` / `include_superseded` applied."""
     total = [0] * num_files
     passed = [0] * num_files
     failed = [0] * num_files
@@ -318,14 +387,16 @@ def compute_dut_counts(
     for fid in range(num_files):
         for rec in records_by_fid.get(fid, ()):
             total[fid] += 1
-            if _is_superseded(rec, dut_exclusion):
+            if _is_superseded(rec, dut_exclusion, include_superseded):
                 superseded[fid] += 1
-            elif rec.status == "Pass":
-                passed[fid] += 1
-            elif rec.status == "Failed":
-                failed[fid] += 1
             else:
-                unknown[fid] += 1
+                status = _effective_status(rec, include_superseded)
+                if status == "Pass":
+                    passed[fid] += 1
+                elif status == "Failed":
+                    failed[fid] += 1
+                else:
+                    unknown[fid] += 1
 
     return {
         "Total": total,
@@ -343,6 +414,7 @@ def compute_dut_counts_on_conditions(
     wafer_index: int,
     fid: int,
     dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
 ) -> list[int]:
     """Recompute `[Pass, Failed, Unknown, Superseded]` matching `getDUTCountOnConditions`."""
     passed = 0
@@ -359,14 +431,16 @@ def compute_dut_counts_on_conditions(
                 continue
             if wafer_index not in (-1, rec.wafer_index):
                 continue
-            if _is_superseded(rec, dut_exclusion):
+            if _is_superseded(rec, dut_exclusion, include_superseded):
                 superseded += 1
-            elif rec.status == "Pass":
-                passed += 1
-            elif rec.status == "Failed":
-                failed += 1
             else:
-                unknown += 1
+                status = _effective_status(rec, include_superseded)
+                if status == "Pass":
+                    passed += 1
+                elif status == "Failed":
+                    failed += 1
+                else:
+                    unknown += 1
 
     return [passed, failed, unknown, superseded]
 
@@ -378,6 +452,7 @@ def compute_bin_stats(
     site: int,
     is_hbin: bool,
     dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
 ) -> dict[int, list[int]]:
     """Recompute `{bin_num: [count per file]}` matching `DatabaseFetcherRust.getBinStats`."""
     stats: dict[int, list[int]] = {}
@@ -387,7 +462,7 @@ def compute_bin_stats(
                 continue
             if site not in (-1, rec.site):
                 continue
-            if _is_superseded(rec, dut_exclusion):
+            if _is_superseded(rec, dut_exclusion, include_superseded):
                 continue
             bin_num = rec.hbin if is_hbin else rec.sbin
             if bin_num is None:
@@ -403,6 +478,7 @@ def compute_wafer_coords(
     sites: Sequence[int],
     fid: int,
     dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
 ) -> dict[int, dict[str, np.ndarray]]:
     """Recompute `{sbin: {"x": ndarray, "y": ndarray}}` matching `getWaferCoordsDict`."""
     if not sites:
@@ -414,7 +490,7 @@ def compute_wafer_coords(
     for rec in records_by_fid.get(fid, ()):
         if rec.wafer_index != wafer_index:
             continue
-        if _is_superseded(rec, dut_exclusion):
+        if _is_superseded(rec, dut_exclusion, include_superseded):
             continue
         if rec.x is None or rec.y is None or rec.sbin is None or rec.site is None:
             continue
@@ -438,6 +514,7 @@ def compute_stacked_wafer(
     sites: Sequence[int],
     file_ids: Sequence[int],
     dut_exclusion: Mapping[int, set[int]],
+    include_superseded: bool = False,
 ) -> dict[int, dict[str, np.ndarray]]:
     """Recompute `{fail_count: {"x": ndarray, "y": ndarray}}` matching `getStackedWaferData`."""
     if not sites or not file_ids:
@@ -450,7 +527,7 @@ def compute_stacked_wafer(
         for rec in records_by_fid.get(fid, ()):
             if rec.head is None or rec.head < 0:
                 continue
-            if _is_superseded(rec, dut_exclusion):
+            if _is_superseded(rec, dut_exclusion, include_superseded):
                 continue
             if rec.x is None or rec.y is None or rec.site is None:
                 continue
@@ -461,7 +538,7 @@ def compute_stacked_wafer(
                 continue
             coord = (rec.x, rec.y)
             prev = fail_dist.setdefault(coord, 0)
-            if rec.status == "Failed":
+            if _effective_status(rec, include_superseded) == "Failed":
                 fail_dist[coord] = prev + 1
 
     grouped: dict[int, tuple[list[int], list[int]]] = {}

@@ -24,6 +24,7 @@ from deps.dut_supersede import (
     compute_latest_only_exclusions,
     compute_stacked_wafer,
     compute_wafer_coords,
+    resolve_superseded_flag_text,
 )
 from deps.SharedSrc import *
 
@@ -173,18 +174,25 @@ class DataInterface:
             )
         return self._dutRecordsCache
 
-    def getLatestOnlyExclusions(self, selectFiles: list[int]) -> dict[int, set[int]]:
+    def getLatestOnlyExclusions(
+        self,
+        selectFiles: list[int],
+        match_wafer_xy: bool = False,
+    ) -> dict[int, set[int]]:
         """Compute (and cache) `{fid: {excluded_dut_index}}` for Latest Only mode."""
         if not self.dbConnected or not selectFiles:
             return {}
-        key = tuple(sorted(set(selectFiles)))
+        fids_key = tuple(sorted(set(selectFiles)))
+        key = (fids_key, bool(match_wafer_xy))
         cached = self._latestExclusionCache.get(key)
         if cached is not None:
             return cached
         records = self._getDutRecords()
         file_dates = self.DatabaseFetcher.getFileDates()
         fid_ranks = compute_latest_fid_ranks(file_dates, force_merge_order=self._mergeMode)
-        excl = compute_latest_only_exclusions(records, key, fid_ranks)
+        excl = compute_latest_only_exclusions(
+            records, fids_key, fid_ranks, match_wafer_xy=match_wafer_xy
+        )
         self._latestExclusionCache[key] = excl
         return excl
         
@@ -193,15 +201,24 @@ class DataInterface:
         return self.file_names
     
     
-    def getFileMetaData(self, dut_exclusion: dict | None = None) -> list:
+    def getFileMetaData(
+        self,
+        dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
+    ) -> list:
         # if database is not exist,
         # return a empty list instead
         if not self.dbConnected:
             return []
         dut_counts = (
             self.DatabaseFetcher.getDUTCountDict()
-            if dut_exclusion is None
-            else compute_dut_counts(self._getDutRecords(), self.num_files, dut_exclusion)
+            if dut_exclusion is None and not include_superseded
+            else compute_dut_counts(
+                self._getDutRecords(),
+                self.num_files,
+                dut_exclusion or {},
+                include_superseded=include_superseded,
+            )
         )
         rows = buildFileMetaData(
             self.file_names, [fg[0] for fg in self.file_paths], self.file_sizes,
@@ -217,6 +234,7 @@ class DataInterface:
         testTuple: tuple,
         selectFiles: list[int] | None = None,
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> bool:
         '''
         For fail marker
@@ -224,11 +242,21 @@ class DataInterface:
         if failcount == -1, parse flagList and update count dict
         if failcount == 0, returns True
         '''
-        if dut_exclusion is not None:
+        if dut_exclusion is not None or include_superseded:
             fids = selectFiles if selectFiles is not None else range(self.num_files)
             for fid in fids:
-                testData = self.getTestDataFromHeadSite(
-                    testTuple, self.availableHeads, self.availableSites, fid
+                testData = (
+                    self.getTestDataFromHeadSite(
+                        testTuple,
+                        self.availableHeads,
+                        self.availableSites,
+                        fid,
+                        include_superseded=True,
+                    )
+                    if include_superseded
+                    else self.getTestDataFromHeadSite(
+                        testTuple, self.availableHeads, self.availableSites, fid
+                    )
                 )
                 testData = apply_dut_exclusion(testData, fid, dut_exclusion)
                 flagList = testData.get("flagList", [])
@@ -261,6 +289,7 @@ class DataInterface:
         testTuple: tuple,
         selectFiles: list[int] | None = None,
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> list:
         '''
         For fail marker
@@ -271,10 +300,13 @@ class DataInterface:
         for fid, head, site in itertools.product(fids, 
                                                  self.availableHeads, 
                                                  self.availableSites):
-            testData = self.getTestDataFromHeadSite(testTuple, 
-                                                    [head], 
-                                                    [site], 
-                                                    fid)
+            testData = (
+                self.getTestDataFromHeadSite(
+                    testTuple, [head], [site], fid, include_superseded=True
+                )
+                if include_superseded
+                else self.getTestDataFromHeadSite(testTuple, [head], [site], fid)
+            )
             testData = apply_dut_exclusion(testData, fid, dut_exclusion)
             cpkList.append(testData.get("Cpk", np.nan))
         return cpkList
@@ -400,7 +432,14 @@ class DataInterface:
         return outData
     
     
-    def getTestDataFromHeadSite(self, testTuple: tuple, selectHeads:list[int], selectSites:list[int], FileID: int) -> dict:
+    def getTestDataFromHeadSite(
+        self,
+        testTuple: tuple,
+        selectHeads: list[int],
+        selectSites: list[int],
+        FileID: int,
+        include_superseded: bool = False,
+    ) -> dict:
         '''
         Get parsed data of the given testTuple, test duts are constrained by heads & sites & fid
         
@@ -408,6 +447,8 @@ class DataInterface:
         `selectHeads`: list of selected STDF heads
         `selectSites`: list of selected STDF sites
         `FileID`: index of loaded files
+        `include_superseded`: when True (Keep All / R&R mode), include single-file
+            STDF-superseded DUTs via `getDutIndexDictFromHeadSite` + `getTestDataFromDutIndex`.
         
         return a dictionary contains:
         see `testDataProcessCore`
@@ -422,10 +463,35 @@ class DataInterface:
         if testInfo["SUB_CODE"] == REC.MPR:
             testInfo["HeadSite"] = set(itertools.product(selectHeads, 
                                                          [-1] if -1 in selectSites else selectSites))
-        testData = self.DatabaseFetcher.getTestDataFromHeadSite(testID, 
-                                                                selectHeads, 
-                                                                selectSites, 
-                                                                FileID)
+        if not include_superseded:
+            testData = self.DatabaseFetcher.getTestDataFromHeadSite(testID, 
+                                                                    selectHeads, 
+                                                                    selectSites, 
+                                                                    FileID)
+        else:
+            dut_map = self.DatabaseFetcher.getDutIndexDictFromHeadSite(
+                selectHeads, selectSites, [FileID]
+            )
+            dut_indices = dut_map.get(FileID)
+            if dut_indices is None or len(dut_indices) == 0:
+                return {}
+            testData = self.DatabaseFetcher.getTestDataFromDutIndex(
+                testID, dut_indices, FileID
+            )
+            if not testData:
+                return {}
+            # Keep only DUTs that actually executed this test (flag >= 0),
+            # matching DatabaseFetcher.getTestDataFromHeadSite semantics.
+            tested = np.asarray(testData["flagList"]) >= 0
+            testData = dict(testData)
+            testData["dutList"] = np.asarray(testData["dutList"])[tested]
+            testData["flagList"] = np.asarray(testData["flagList"])[tested]
+            if "dataList" in testData:
+                arr = np.asarray(testData["dataList"])
+                testData["dataList"] = arr[:, tested] if arr.ndim == 2 else arr[tested]
+            if "stateList" in testData:
+                sarr = np.asarray(testData["stateList"])
+                testData["stateList"] = sarr[:, tested] if sarr.ndim == 2 else sarr[tested]
         
         return self.testDataProcessCore(testTuple, testInfo, testData, FileID)
     
@@ -466,6 +532,7 @@ class DataInterface:
         selectSites: list[int],
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> dict:
         '''
         Get all required test data for TestDataTable display
@@ -487,7 +554,13 @@ class DataInterface:
         testInfo = {}
         dutIndexDict = {}
         for testTup, fid in itertools.product(testTuples, selectFiles):
-            test_fid = self.getTestDataFromHeadSite(testTup, selectHeads, selectSites, fid)
+            test_fid = (
+                self.getTestDataFromHeadSite(
+                    testTup, selectHeads, selectSites, fid, include_superseded=True
+                )
+                if include_superseded
+                else self.getTestDataFromHeadSite(testTup, selectHeads, selectSites, fid)
+            )
             test_fid = apply_dut_exclusion(test_fid, fid, dut_exclusion)
             if ("TEST_NAME" in test_fid) and (testTup not in testInfo):
                 testInfo[testTup] = [test_fid.pop("TEST_NAME"), 
@@ -510,9 +583,15 @@ class DataInterface:
                                         range(len(dutIndexDict[fid]))
                                         ))
                 # add dict of dut index -> (part id, part text, head site, dut flag)
-                dutInfo[fid] = self.DatabaseFetcher.getPartialDUTInfoOnCondition(selectHeads, 
-                                                                                 selectSites, 
-                                                                                 fid)
+                partial = self.DatabaseFetcher.getPartialDUTInfoOnCondition(
+                    selectHeads, selectSites, fid
+                )
+                if include_superseded:
+                    partial = {
+                        dut_idx: (*row[:-1], resolve_superseded_flag_text(row[-1]))
+                        for dut_idx, row in partial.items()
+                    }
+                dutInfo[fid] = partial
             else:
                 # fid doesn't contain any tests in testTuples
                 dut2ind[fid] = {}
@@ -621,6 +700,7 @@ class DataInterface:
         selectSites: list[int],
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ):
         '''
         Generate data of `Test Statistic` table when `Trend`/`Histo`/`Info` tab is activated
@@ -654,7 +734,13 @@ class DataInterface:
         default_order = [testTuples, selectHeads, selectSites, selectFiles]
         floatFormat = getSetting().getFloatFormat()
         for testTup, head, site, fid in itertools.product(*default_order):
-            testDataDict = self.getTestDataFromHeadSite(testTup, [head], [site], fid)
+            testDataDict = (
+                self.getTestDataFromHeadSite(
+                    testTup, [head], [site], fid, include_superseded=True
+                )
+                if include_superseded
+                else self.getTestDataFromHeadSite(testTup, [head], [site], fid)
+            )
             testDataDict = apply_dut_exclusion(testDataDict, fid, dut_exclusion)
             # if current file doesn't have testID, 
             # `testDataDict` will be emtpy
@@ -702,6 +788,7 @@ class DataInterface:
         selectSites: list[int],
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ):
         '''
         Generate HBIN/SBIN distribution of selected heads and sites
@@ -721,7 +808,9 @@ class DataInterface:
         rowList = []
         ## maxLen
         maxLen = 0
-        records = self._getDutRecords() if dut_exclusion is not None else None
+        use_records = dut_exclusion is not None or include_superseded
+        records = self._getDutRecords() if use_records else None
+        excl = dut_exclusion or {}
         
         default_order = [["H", "S"], selectHeads, selectSites, selectFiles]
         for binType, head, site, fid in itertools.product(*default_order):
@@ -735,12 +824,18 @@ class DataInterface:
                                                               "All Sites" if site == -1 else f"Site{site}"))
             # isHbinList.append(isHbin)
             # preparations for calculation
-            if dut_exclusion is None:
+            if not use_records:
                 binSummary = self.DatabaseFetcher.getBinStats(head, site, isHbin)
                 counts = self.DatabaseFetcher.getDUTCountOnConditions(head, site, -1, fid)
             else:
-                binSummary = compute_bin_stats(records, self.num_files, head, site, isHbin, dut_exclusion)
-                counts = compute_dut_counts_on_conditions(records, head, site, -1, fid, dut_exclusion)
+                binSummary = compute_bin_stats(
+                    records, self.num_files, head, site, isHbin, excl,
+                    include_superseded=include_superseded,
+                )
+                counts = compute_dut_counts_on_conditions(
+                    records, head, site, -1, fid, excl,
+                    include_superseded=include_superseded,
+                )
             totalBinCnt = sum([cntList[fid] for _, cntList in binSummary.items()])
             row = []
             # add yield and dut counts in the row
@@ -771,6 +866,7 @@ class DataInterface:
         waferTuples: list[tuple],
         selectSites: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ):
         '''
         Generate wafer statistics and SBIN distribution
@@ -789,7 +885,9 @@ class DataInterface:
         rowList = []
         ## maxLen
         maxLen = 0
-        records = self._getDutRecords() if dut_exclusion is not None else None
+        use_records = dut_exclusion is not None or include_superseded
+        records = self._getDutRecords() if use_records else None
+        excl = dut_exclusion or {}
         
         for waferTuple, site in itertools.product(waferTuples, selectSites):
             waferIndex, fid, _ = waferTuple
@@ -801,12 +899,18 @@ class DataInterface:
             vHeaderLabels.append("{}#{} / {}".format("" if self.num_files == 1 else f"File{fid} / ",
                                                      waferIndex, 
                                                      "All Sites" if site == -1 else f"Site{site}"))
-            if dut_exclusion is None:
+            if not use_records:
                 coordsDict = self.DatabaseFetcher.getWaferCoordsDict(waferIndex, [site], fid)
                 counts = self.DatabaseFetcher.getDUTCountOnConditions(-1, site, waferIndex, fid)
             else:
-                coordsDict = compute_wafer_coords(records, waferIndex, [site], fid, dut_exclusion)
-                counts = compute_dut_counts_on_conditions(records, -1, site, waferIndex, fid, dut_exclusion)
+                coordsDict = compute_wafer_coords(
+                    records, waferIndex, [site], fid, excl,
+                    include_superseded=include_superseded,
+                )
+                counts = compute_dut_counts_on_conditions(
+                    records, -1, site, waferIndex, fid, excl,
+                    include_superseded=include_superseded,
+                )
             totalDies = sum([len(xyDict["x"]) for xyDict in coordsDict.values()])
             row = []
             # add yield and dut counts in the row
@@ -845,6 +949,7 @@ class DataInterface:
         selectSites: list[int],
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> dict:
         '''
         Get single-head, multi-site trend chart data of ONE test item
@@ -870,7 +975,13 @@ class DataInterface:
             sitesDict = data.setdefault(fid, {})
             infoDict: dict = testInfo.setdefault(fid, {})
             # retrieve single site data only
-            test_site_fid = self.getTestDataFromHeadSite(testTuple, [head], [site], fid)
+            test_site_fid = (
+                self.getTestDataFromHeadSite(
+                    testTuple, [head], [site], fid, include_superseded=True
+                )
+                if include_superseded
+                else self.getTestDataFromHeadSite(testTuple, [head], [site], fid)
+            )
             test_site_fid = apply_dut_exclusion(test_site_fid, fid, dut_exclusion)
             if len(test_site_fid) == 0:
                 # skip this site if no data
@@ -911,6 +1022,7 @@ class DataInterface:
         site: int,
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> dict:
         '''
         Get single-head, single-site HBIN & SBIN data from selected files
@@ -925,14 +1037,19 @@ class DataInterface:
         `SBIN_Ticks`: dict, key: all SBINs in `SBIN`, value: [(i, tick name)]
         '''
         binData = {"HS": (head, site)}
-        records = self._getDutRecords() if dut_exclusion is not None else None
+        use_records = dut_exclusion is not None or include_superseded
+        records = self._getDutRecords() if use_records else None
+        excl = dut_exclusion or {}
         for isHBIN in [True, False]:
             # convert bin -> [count] 
             # to fid -> {bin -> count}
             orig = (
                 self.DatabaseFetcher.getBinStats(head, site, isHBIN=isHBIN)
-                if dut_exclusion is None
-                else compute_bin_stats(records, self.num_files, head, site, isHBIN, dut_exclusion)
+                if not use_records
+                else compute_bin_stats(
+                    records, self.num_files, head, site, isHBIN, excl,
+                    include_superseded=include_superseded,
+                )
             )
             new = {}
             for bin_num, cntList in orig.items():
@@ -963,6 +1080,7 @@ class DataInterface:
         selectSites: list[int],
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ) -> dict:
         '''
         Get single-head, multi-site trend chart data of ONE test item
@@ -986,13 +1104,18 @@ class DataInterface:
         if any(map(lambda i: not isinstance(i, int), bounds)):
             return {}
         statistic = {}
-        records = self._getDutRecords() if dut_exclusion is not None else None
+        use_records = dut_exclusion is not None or include_superseded
+        records = self._getDutRecords() if use_records else None
+        excl = dut_exclusion or {}
         if waferInd == -1:
             # stacked wafer map aggregates the checked files only
             data = (
                 self.DatabaseFetcher.getStackedWaferData(selectSites, selectFiles)
-                if dut_exclusion is None
-                else compute_stacked_wafer(records, selectSites, selectFiles, dut_exclusion)
+                if not use_records
+                else compute_stacked_wafer(
+                    records, selectSites, selectFiles, excl,
+                    include_superseded=include_superseded,
+                )
             )
             for count in data.keys():
                 # for bypass validation check only
@@ -1000,8 +1123,11 @@ class DataInterface:
         else:
             data = (
                 self.DatabaseFetcher.getWaferCoordsDict(waferInd, selectSites, fid)
-                if dut_exclusion is None
-                else compute_wafer_coords(records, waferInd, selectSites, fid, dut_exclusion)
+                if not use_records
+                else compute_wafer_coords(
+                    records, waferInd, selectSites, fid, excl,
+                    include_superseded=include_superseded,
+                )
             )
             totalDies = sum([len(xyDict["x"]) for xyDict in data.values()])
             # key: sbin, value: {"x", "y"}

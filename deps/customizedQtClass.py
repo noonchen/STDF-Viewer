@@ -297,14 +297,35 @@ class NormalProxyModel(FlippedProxyModel):
         return self.sourceModel().headerData(section, orientation, role)
 
     
+from deps.dut_supersede import resolve_superseded_flag_text
+
+
 class ColorSqlQueryModel(QtSql.QSqlQueryModel):
     def __init__(self, parent) -> None:
         super().__init__(parent)
+        self.keepAllSuperseded: bool = False
+
+    def setKeepAllSuperseded(self, enabled: bool) -> None:
+        if self.keepAllSuperseded == enabled:
+            return
+        self.keepAllSuperseded = enabled
+        rows = self.rowCount()
+        cols = self.columnCount()
+        if rows > 0 and cols > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(rows - 1, cols - 1))
         
     def data(self, index: QtCore.QModelIndex, role: int):
         if role == QtCore.Qt.ItemDataRole.TextAlignmentRole:
             # change default aligment to center
             return QtCore.Qt.AlignmentFlag.AlignCenter
+
+        if (
+            self.keepAllSuperseded
+            and role == QtCore.Qt.ItemDataRole.DisplayRole
+            and index.column() == super().columnCount() - 1
+        ):
+            raw = super().data(index, role)
+            return resolve_superseded_flag_text(raw)
         
         if (role == QtCore.Qt.ItemDataRole.ForegroundRole or 
             role == QtCore.Qt.ItemDataRole.BackgroundColorRole or 
@@ -315,6 +336,8 @@ class ColorSqlQueryModel(QtSql.QSqlQueryModel):
             # right most element of current row
             dutFlagIndex = super().index(index.row(), super().columnCount()-1)
             dutFlag = super().data(dutFlagIndex, QtCore.Qt.ItemDataRole.DisplayRole)
+            if self.keepAllSuperseded:
+                dutFlag = resolve_superseded_flag_text(dutFlag)
             if isinstance(dutFlag, str):
                 if role == QtCore.Qt.ItemDataRole.ForegroundRole:
                     if dutFlag.startswith("Fail") or dutFlag.startswith("Supersede"):

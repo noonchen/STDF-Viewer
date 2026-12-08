@@ -10,6 +10,7 @@ Pure Python tests covering:
 import numpy as np
 
 from deps.dut_supersede import (
+    SupersedeMode,
     build_dut_records,
     compute_bin_stats,
     compute_dut_counts,
@@ -21,6 +22,7 @@ from deps.dut_supersede import (
     file_dates_from_rows,
     normalize_stdf_timestamp,
     parse_dut_record,
+    resolve_superseded_flag_text,
 )
 
 
@@ -377,3 +379,126 @@ class TestAggregations:
         ones = set(zip(stacked[1]["x"].tolist(), stacked[1]["y"].tolist(), strict=True))
         assert zeros == {(1, 0), (2, 0)}
         assert ones == {(0, 0)}
+
+
+class TestKeepAllAndWaferXY:
+    def test_supersede_mode_values(self):
+        assert SupersedeMode.DEFAULT == "default"
+        assert SupersedeMode.LATEST_ONLY == "latest"
+        assert SupersedeMode.KEEP_ALL == "keep_all"
+
+    def test_resolve_superseded_flag_text_decodes_raw_part_flg_bits(self):
+        assert resolve_superseded_flag_text("Superseded - 0x01") == "Pass - 0x01"
+        assert resolve_superseded_flag_text("Superseded - 0x03") == "Pass - 0x03"
+        assert resolve_superseded_flag_text("Superseded - 0x09") == "Failed - 0x09"
+        assert resolve_superseded_flag_text("Superseded - 0x11") == "Unknown - 0x11"
+        assert resolve_superseded_flag_text("Superseded - 0x19") == "Unknown - 0x19"
+        # Non-superseded text is preserved unchanged
+        assert resolve_superseded_flag_text("Pass - 0x00") == "Pass - 0x00"
+        assert resolve_superseded_flag_text("Failed - 0x08") == "Failed - 0x08"
+        assert resolve_superseded_flag_text("Unknown - 0x00") == "Unknown - 0x00"
+
+    def test_parse_dut_record_preserves_raw_status_on_superseded_rows(self):
+        rec_pass = parse_dut_record(0, 1, make_full_row(dut_flag="Superseded - 0x01"))
+        rec_fail = parse_dut_record(0, 2, make_full_row(dut_flag="Superseded - 0x09"))
+        rec_unkn = parse_dut_record(0, 3, make_full_row(dut_flag="Superseded - 0x11"))
+        assert (rec_pass.status, rec_pass.raw_status, rec_pass.stdf_superseded) == (
+            "Superseded",
+            "Pass",
+            True,
+        )
+        assert (rec_fail.status, rec_fail.raw_status, rec_fail.stdf_superseded) == (
+            "Superseded",
+            "Failed",
+            True,
+        )
+        assert (rec_unkn.status, rec_unkn.raw_status, rec_unkn.stdf_superseded) == (
+            "Superseded",
+            "Unknown",
+            True,
+        )
+
+    def test_wafer_xy_match_handles_reset_part_ids_on_partial_retest(self):
+        # Pass 1 (fid 0, W01): die (0, 0) PART_ID="1" Pass, die (5, 12) PART_ID="42" Failed
+        # Pass 2 (fid 1, W01): retest of die (5, 12) with prober-reset PART_ID="1" Pass
+        # Pass 3 (fid 2, W02): different wafer W02 die (5, 12) PART_ID="1" Failed
+        full = {
+            0: {
+                1: make_full_row(0, "1", wafer_id="W01", xy=(0, 0), dut_flag="Pass - 0x00"),
+                2: make_full_row(0, "42", wafer_id="W01", xy=(5, 12), dut_flag="Failed - 0x08"),
+            },
+            1: {
+                1: make_full_row(1, "1", wafer_id="W01", xy=(5, 12), dut_flag="Pass - 0x00"),
+            },
+            2: {
+                1: make_full_row(2, "1", wafer_id="W02", xy=(5, 12), dut_flag="Failed - 0x08"),
+            },
+        }
+        records = build_dut_records(full)
+        ranks = {0: 0, 1: 1, 2: 2}
+
+        # Default PART_ID mode wrongly drops (0, 1) (PART_ID="1" at (0, 0))
+        excl_pid = compute_latest_only_exclusions(records, [0, 1, 2], ranks, match_wafer_xy=False)
+        assert excl_pid == {0: {1}}
+
+        # Wafer (X, Y) mode drops (0, 2) (die (5, 12) on W01) and keeps (0, 1) and W02 (2, 1)!
+        excl_xy = compute_latest_only_exclusions(records, [0, 1, 2], ranks, match_wafer_xy=True)
+        assert excl_xy == {0: {2}}
+
+    def test_wafer_xy_match_dedups_blank_part_id_and_falls_back_for_ft_duts(self):
+        full = {
+            0: {
+                1: make_full_row(0, "", wafer_id="W01", xy=(3, 4), dut_flag="Failed - 0x08"),
+                2: make_full_row(0, "FT-1", wafer_id=None, xy=None, dut_flag="Failed - 0x08"),
+            },
+            1: {
+                1: make_full_row(1, None, wafer_id="W01", xy=(3, 4), dut_flag="Pass - 0x00"),
+                2: make_full_row(1, "FT-1", wafer_id=None, xy=None, dut_flag="Pass - 0x00"),
+            },
+        }
+        records = build_dut_records(full)
+        excl = compute_latest_only_exclusions(records, [0, 1], {0: 0, 1: 1}, match_wafer_xy=True)
+        assert excl == {0: {1, 2}}
+
+    def test_keep_all_aggregations_restore_stdf_superseded_runs(self):
+        # Single file R&R study: 3 runs of SN1, first two STDF-superseded (1 fail, 1 pass),
+        # third active (pass).
+        full = {
+            0: {
+                1: make_full_row(
+                    0, "SN1", head=1, site=0, hbin=2, sbin=20, wafer_id="W01", xy=(0, 0),
+                    dut_flag="Superseded - 0x09",
+                ),
+                2: make_full_row(
+                    0, "SN1", head=1, site=0, hbin=1, sbin=10, wafer_id="W01", xy=(0, 0),
+                    dut_flag="Superseded - 0x01",
+                ),
+                3: make_full_row(
+                    0, "SN1", head=1, site=0, hbin=1, sbin=10, wafer_id="W01", xy=(0, 0),
+                    dut_flag="Pass - 0x00",
+                ),
+            }
+        }
+        records = build_dut_records(full, wafer_index_map={(0, 1): 1, (0, 2): 1, (0, 3): 1})
+
+        # Keep All (include_superseded=True): 0 superseded, 2 pass, 1 failed!
+        counts = compute_dut_counts(records, 1, {}, include_superseded=True)
+        assert counts == {
+            "Total": [3],
+            "Pass": [2],
+            "Failed": [1],
+            "Unknown": [0],
+            "Superseded": [0],
+        }
+        assert compute_dut_counts_on_conditions(
+            records, 1, 0, -1, 0, {}, include_superseded=True
+        ) == [2, 1, 0, 0]
+        assert compute_bin_stats(
+            records, 1, 1, -1, is_hbin=True, dut_exclusion={}, include_superseded=True
+        ) == {1: [2], 2: [1]}
+        coords = compute_wafer_coords(records, 1, [-1], 0, {}, include_superseded=True)
+        assert len(coords[10]["x"]) == 2
+        assert len(coords[20]["x"]) == 1
+        stacked = compute_stacked_wafer(records, [-1], [0], {}, include_superseded=True)
+        assert set(stacked.keys()) == {1}  # 1 failed run at (0, 0)
+        assert stacked[1]["x"].tolist() == [0]

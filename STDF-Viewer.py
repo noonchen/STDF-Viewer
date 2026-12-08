@@ -32,6 +32,7 @@ from itertools import product
 from deps.SharedSrc import *
 from deps.ui.transSrc import transDict
 from deps.DataInterface import DataInterface
+from deps.dut_supersede import SupersedeMode
 from deps.customizedQtClass import *
 from deps.ChartWidgets import *
 from deps.StdLoader import StdfLoader
@@ -864,9 +865,15 @@ class MyWindow(QtWidgets.QMainWindow):
         if id(self.ui.All) not in self._connectedCbs:
             self.ui.All.clicked.connect(self.onSelect)
             self._connectedCbs.add(id(self.ui.All))
-        if id(self.ui.latestOnly_cb) not in self._connectedCbs:
-            self.ui.latestOnly_cb.clicked.connect(self.onSelect)
-            self._connectedCbs.add(id(self.ui.latestOnly_cb))
+        for dut_ctrl in (
+            self.ui.supersedeDefault_rb,
+            self.ui.supersedeLatest_rb,
+            self.ui.supersedeKeepAll_rb,
+            self.ui.matchWaferXY_cb,
+        ):
+            if id(dut_ctrl) not in self._connectedCbs:
+                dut_ctrl.clicked.connect(self.onSelect)
+                self._connectedCbs.add(id(dut_ctrl))
         # iterate the dicts directly to avoid an extra list holding every checkbox
         for cb_dict in (self.site_cb_dict, self.head_cb_dict, self.file_cb_dict):
             for cb in cb_dict.values():
@@ -954,9 +961,9 @@ class MyWindow(QtWidgets.QMainWindow):
             self.ui.gridLayout_site_select.addWidget(cb, row, col)
             self.site_cb_dict[siteNum] = cb
         
-        # set max height in order to resize site/head selection tab control
-        # +2: row 0 holds All/checkAll/cancelAll and sites start at row 1
-        nrow_sites = max(self.site_cb_dict, default=-1) // self.CHECKBOX_PER_ROW + 2
+        # set max height in order to resize site/head/dut selection tab control
+        # +2: row 0 holds All/checkAll/cancelAll and sites start at row 1 (min 2 rows for DUT Selection)
+        nrow_sites = max(2, max(self.site_cb_dict, default=-1) // self.CHECKBOX_PER_ROW + 2)
         selectionHeight = 50 + (self.ui.gridLayout_site_select.cellRect(0, 0).height() + 7) * nrow_sites
         self.ui.site_head_selection.setMaximumHeight(selectionHeight)
     
@@ -1050,14 +1057,33 @@ class MyWindow(QtWidgets.QMainWindow):
             model.appendRow(QtGui.QStandardItem(data))
 
 
+    def getSupersedeMode(self) -> SupersedeMode:
+        if self.ui.supersedeLatest_rb.isChecked():
+            return SupersedeMode.LATEST_ONLY
+        if self.ui.supersedeKeepAll_rb.isChecked():
+            return SupersedeMode.KEEP_ALL
+        return SupersedeMode.DEFAULT
+
     def isLatestOnly(self) -> bool:
-        return self.ui.latestOnly_cb.isChecked()
+        return self.getSupersedeMode() == SupersedeMode.LATEST_ONLY
+
+    def isKeepAllRuns(self) -> bool:
+        return self.getSupersedeMode() == SupersedeMode.KEEP_ALL
+
+    def isMatchWaferXY(self) -> bool:
+        return self.ui.matchWaferXY_cb.isEnabled() and self.ui.matchWaferXY_cb.isChecked()
+
+    def _syncDutSelectionWidgets(self):
+        has_wafer = self.data_interface is None or self.data_interface.containsWafer
+        self.ui.matchWaferXY_cb.setEnabled(self.isLatestOnly() and has_wafer)
 
     def _activeDutExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
         if self.data_interface is None or not self.isLatestOnly():
             return None
         fids = self.getCheckedFiles() if selectFiles is None else selectFiles
-        return self.data_interface.getLatestOnlyExclusions(fids)
+        return self.data_interface.getLatestOnlyExclusions(
+            fids, match_wafer_xy=self.isMatchWaferXY()
+        )
 
     def _readWaferIndexMap(self) -> dict[tuple[int, int], int]:
         mapping: dict[tuple[int, int], int] = {}
@@ -1074,10 +1100,13 @@ class MyWindow(QtWidgets.QMainWindow):
             self.fileMetaData = self.data_interface.getFileMetaData()
             selFiles = self.getCheckedFiles()
             excl = self._activeDutExclusion(selFiles)
+            keepAll = self.isKeepAllRuns()
             rows = (
                 self.fileMetaData
-                if excl is None
-                else self.data_interface.getFileMetaData(dut_exclusion=excl)
+                if excl is None and not keepAll
+                else self.data_interface.getFileMetaData(
+                    dut_exclusion=excl, include_superseded=keepAll
+                )
             )
             self.applyFileInfoRows(rows, selectFiles=selFiles)
     
@@ -1156,6 +1185,7 @@ class MyWindow(QtWidgets.QMainWindow):
         header.setVisible(True)
         
         self.proxyModel_tmodel_dut.setExcludedDuts(None)
+        self.tmodel_dut.setKeepAllSuperseded(self.isKeepAllRuns())
         self.tmodel_dut.setQuery(QtSql.QSqlQuery(DUT_SUMMARY_QUERY, self.db_dut))
         
         for column in range(0, header.count()):
@@ -1278,30 +1308,37 @@ class MyWindow(QtWidgets.QMainWindow):
             self.ui.SearchBox.setDisabled(False)
             self.ui.ClearButton.setDisabled(False)
         
+        self._syncDutSelectionWidgets()
         if self.data_interface:
             selHeads = set(self.getCheckedHeads())
             selSites = set(self.getCheckedSites())
             selFiles = set(self.getCheckedFiles())
-            latestOnly = self.isLatestOnly()
+            supersedeMode = self.getSupersedeMode()
+            matchWaferXY = self.isMatchWaferXY()
+            keepAll = supersedeMode == SupersedeMode.KEEP_ALL
 
             tabChanged = currentTab != self.preTab
-            (preHeads, preSites, preTests, preFiles, preLatestOnly) = self.selectionTracker.setdefault(
-                currentTab, (None, None, None, None, None)
+            (preHeads, preSites, preTests, preFiles, preMode, preMatchXY) = (
+                self.selectionTracker.setdefault(
+                    currentTab, (None, None, None, None, None, None)
+                )
             )
             filesChanged = preFiles != selFiles
-            latestOnlyChanged = preLatestOnly != latestOnly
+            dutModeChanged = preMode != supersedeMode or preMatchXY != matchWaferXY
             # the wafer list only exists on the wafer tab and is the only
             # content that depends on the file selection, rebuild it before
             # reading the wafer selection
             if currentTab == tab.Wafer and filesChanged:
                 self.refreshWaferList()
-            if filesChanged or latestOnlyChanged:
+            if filesChanged or dutModeChanged:
                 sortedFiles = sorted(selFiles)
                 excl = self._activeDutExclusion(sortedFiles)
                 infoRows = (
                     self.fileMetaData
-                    if excl is None
-                    else self.data_interface.getFileMetaData(dut_exclusion=excl)
+                    if excl is None and not keepAll
+                    else self.data_interface.getFileMetaData(
+                        dut_exclusion=excl, include_superseded=keepAll
+                    )
                 )
                 self.applyFileInfoRows(infoRows, selectFiles=sortedFiles)
             if filesChanged:
@@ -1315,7 +1352,7 @@ class MyWindow(QtWidgets.QMainWindow):
                 preSites != selSites or
                 preTests != selTests or
                 preFiles != selFiles or
-                latestOnlyChanged):
+                dutModeChanged):
                 # if any changes, update current tab
                 updateTab = True
                 updateStat = True
@@ -1334,15 +1371,18 @@ class MyWindow(QtWidgets.QMainWindow):
             
             self.preTab = currentTab
             # always update pre selection at last
-            self.selectionTracker[currentTab] = (selHeads, selSites, selTests, selFiles, latestOnly)
+            self.selectionTracker[currentTab] = (
+                selHeads, selSites, selTests, selFiles, supersedeMode, matchWaferXY
+            )
     
     
     def isTestFail(self, selected_string: str) -> str:
         testTuple = parseTestString(selected_string, False)
         selFiles = self.getCheckedFiles()
         excl = self._activeDutExclusion(selFiles)
+        keepAll = self.isKeepAllRuns()
         testPass = self.data_interface.checkTestPassFail(
-            testTuple, selectFiles=selFiles, dut_exclusion=excl
+            testTuple, selectFiles=selFiles, dut_exclusion=excl, include_superseded=keepAll
         )
         settings = getSetting()
         
@@ -1355,7 +1395,7 @@ class MyWindow(QtWidgets.QMainWindow):
         
         # check if cpk is lower than the threshold
         cpkList = self.data_interface.getTestCpkList(
-            testTuple, selectFiles=selFiles, dut_exclusion=excl
+            testTuple, selectFiles=selFiles, dut_exclusion=excl, include_superseded=keepAll
         )
         for cpk in cpkList:
             if not np.isnan(cpk):
@@ -1401,7 +1441,8 @@ class MyWindow(QtWidgets.QMainWindow):
                                                         self.getCheckedHeads(), 
                                                         self.getCheckedSites(),
                                                         selFiles,
-                                                        dut_exclusion=self._activeDutExclusion(selFiles))
+                                                        dut_exclusion=self._activeDutExclusion(selFiles),
+                                                        include_superseded=self.isKeepAllRuns())
         self.tmodel_data.setTestData(d["Data"])
         self.tmodel_data.setTestInfo(d["TestInfo"])
         self.tmodel_data.setDutIndexMap(d["dut2ind"])
@@ -1433,9 +1474,11 @@ class MyWindow(QtWidgets.QMainWindow):
         selHeads = self.getCheckedHeads()
         selFiles = self.getCheckedFiles()
         excl = self._activeDutExclusion(selFiles)
+        keepAll = self.isKeepAllRuns()
         # update Test Data table in info tab
         if tabType == tab.Info:
             # filter dut summary table if in Info tab and head & site changed
+            self.tmodel_dut.setKeepAllSuperseded(keepAll)
             self.proxyModel_tmodel_dut.updateHeadsSites(selHeads, selSites)
             self.proxyModel_tmodel_dut.setSelectedFiles(selFiles)
             self.proxyModel_tmodel_dut.setExcludedDuts(excl)
@@ -1453,7 +1496,10 @@ class MyWindow(QtWidgets.QMainWindow):
         self.clearCurrentTab(tabType)
         tabLayout: QtWidgets.QVBoxLayout = self.tab_dict[tabType]["layout"]
         for testTuple, head in product(selTests, selHeads):
-            chart = self.genPlot(testTuple, head, selSites, tabType, selFiles, dut_exclusion=excl)
+            chart = self.genPlot(
+                testTuple, head, selSites, tabType, selFiles,
+                dut_exclusion=excl, include_superseded=keepAll,
+            )
             if isinstance(chart, QtWidgets.QGraphicsView):
                 tabLayout.addWidget(chart)
             elif isinstance(chart, list):
@@ -1470,6 +1516,7 @@ class MyWindow(QtWidgets.QMainWindow):
         selTests = self.getSelectedTests()
         selFiles = self.getCheckedFiles()
         excl = self._activeDutExclusion(selFiles)
+        keepAll = self.isKeepAllRuns()
         horizontalHeader = self.ui.dataTable.horizontalHeader()
         verticalHeader = self.ui.dataTable.verticalHeader()
         settings = getSetting()
@@ -1480,7 +1527,8 @@ class MyWindow(QtWidgets.QMainWindow):
                                                       self.getCheckedHeads(), 
                                                       self.getCheckedSites(),
                                                       selFiles,
-                                                      dut_exclusion=excl)
+                                                      dut_exclusion=excl,
+                                                      include_superseded=keepAll)
             HHeader = d["HHeader"]
             indexOfFail = HHeader.index("Fail Num")
             indexOfCpk = HHeader.index("Cpk")
@@ -1510,12 +1558,14 @@ class MyWindow(QtWidgets.QMainWindow):
                 d = self.data_interface.getBinStatistics(self.getCheckedHeads(), 
                                                          self.getCheckedSites(),
                                                          selFiles,
-                                                         dut_exclusion=excl)
+                                                         dut_exclusion=excl,
+                                                         include_superseded=keepAll)
             else:
                 # wafer tab
                 d = self.data_interface.getWaferStatistics(selTests, 
                                                            self.getCheckedSites(),
-                                                           dut_exclusion=excl)
+                                                           dut_exclusion=excl,
+                                                           include_superseded=keepAll)
             self.bwmodel.setContent(d["Rows"])
             self.bwmodel.setColumnCount(d["maxLen"])
             self.bwmodel.setHHeader([])
@@ -1546,6 +1596,7 @@ class MyWindow(QtWidgets.QMainWindow):
         tabType: tab,
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
+        include_superseded: bool = False,
     ):
         '''
         testTuple: (test_num, pmr, test_name)
@@ -1555,7 +1606,8 @@ class MyWindow(QtWidgets.QMainWindow):
         '''
         if tabType == tab.Trend:
             tdata = self.data_interface.getTrendChartData(
-                testTuple, head, selectSites, selectFiles, dut_exclusion=dut_exclusion
+                testTuple, head, selectSites, selectFiles,
+                dut_exclusion=dut_exclusion, include_superseded=include_superseded,
             )
             tchart = TrendChart()
             tchart.setFileNames(self.data_interface.getFileNames())
@@ -1566,7 +1618,8 @@ class MyWindow(QtWidgets.QMainWindow):
         
         elif tabType == tab.Histo:
             tdata = self.data_interface.getTrendChartData(
-                testTuple, head, selectSites, selectFiles, dut_exclusion=dut_exclusion
+                testTuple, head, selectSites, selectFiles,
+                dut_exclusion=dut_exclusion, include_superseded=include_superseded,
             )
             hchart = HistoChart()
             hchart.setFileNames(self.data_interface.getFileNames())
@@ -1577,7 +1630,8 @@ class MyWindow(QtWidgets.QMainWindow):
         
         elif tabType == tab.Wafer:
             wdata = self.data_interface.getWaferMapData(
-                testTuple, selectSites, selectFiles, dut_exclusion=dut_exclusion
+                testTuple, selectSites, selectFiles,
+                dut_exclusion=dut_exclusion, include_superseded=include_superseded,
             )
             wchart = WaferMap()
             wchart.setWaferData(wdata)
@@ -1590,7 +1644,8 @@ class MyWindow(QtWidgets.QMainWindow):
             # one site per binchart
             for site in selectSites:
                 bdata = self.data_interface.getBinChartData(
-                    head, site, selectFiles, dut_exclusion=dut_exclusion
+                    head, site, selectFiles,
+                    dut_exclusion=dut_exclusion, include_superseded=include_superseded,
                 )
                 bchartgen = BinChartGenerator()
                 bchartgen.setBinData(bdata)
@@ -1792,6 +1847,7 @@ class MyWindow(QtWidgets.QMainWindow):
             
             # disable/enable wafer tab
             self.ui.tabControl.setTabEnabled(tab.Wafer, self.data_interface.containsWafer)
+            self._syncDutSelectionWidgets()
     
             # update listView
             self.completeTestList = self.data_interface.completeTestList
