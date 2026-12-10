@@ -33,6 +33,12 @@ from deps.SharedSrc import *
 from deps.ui.transSrc import transDict
 from deps.DataInterface import DataInterface
 from deps.dut_supersede import ResultMode, SupersedeMode
+from deps.temperature import (  # issue #212 — shared grammar
+    format_temperature_group,
+    format_temperature_label,
+    resolve_dut_temperature,
+    temperature_sort_key,
+)
 from deps.customizedQtClass import *
 from deps.ChartWidgets import *
 from deps.StdLoader import StdfLoader
@@ -231,6 +237,12 @@ class MyWindow(QtWidgets.QMainWindow):
         self.fileMetaData = []
         # hide file selection until multiple files are loaded
         self.ui.file_selection.hide()
+        # issue #212: Temperature Selection group box, built
+        # dynamically under the File Selection box (same group-box pattern;
+        # hidden until >= 2 temperature groups resolve)
+        self._buildTemperatureSelectionUI()
+        self.temp_cb_dict = {}
+        self.temperature_selection.hide()
         # track widgets whose click signal has already been connected
         self._connectedCbs = set()
         # track whether the pending load came from MergePanel (merge order vs timestamp)
@@ -954,7 +966,7 @@ class MyWindow(QtWidgets.QMainWindow):
             self.ui.excludedReset_btn.clicked.connect(self.onResetExcludedDuts)
             self._connectedCbs.add(id(self.ui.excludedReset_btn))
         # iterate the dicts directly to avoid an extra list holding every checkbox
-        for cb_dict in (self.site_cb_dict, self.head_cb_dict, self.file_cb_dict):
+        for cb_dict in (self.site_cb_dict, self.head_cb_dict, self.file_cb_dict, self.temp_cb_dict):
             for cb in cb_dict.values():
                 if id(cb) not in self._connectedCbs:
                     cb.clicked.connect(self.onSelect)
@@ -1008,6 +1020,92 @@ class MyWindow(QtWidgets.QMainWindow):
         self.ui.file_selection.show()
     
     
+    def _buildTemperatureSelectionUI(self):
+        """issue #212: build the Temperature Selection group
+        box dynamically under the File Selection box — same group-box /
+        grid pattern, one checkbox per discovered temperature group."""
+        ui = self.ui
+        self.temperature_selection = QtWidgets.QGroupBox(ui.Selection_splitter)
+        self.temperature_selection.setObjectName("temperature_selection")
+        self.temperature_selection.setTitle(self.tr("Temperature Selection"))
+        self.verticalLayout_temp = QtWidgets.QVBoxLayout(self.temperature_selection)
+        self.verticalLayout_temp.setContentsMargins(0, 0, 0, 0)
+        self.verticalLayout_temp.setSpacing(0)
+        self.verticalLayout_temp.setObjectName("verticalLayout_temp")
+        self.gridLayout_temp_select = QtWidgets.QGridLayout()
+        self.gridLayout_temp_select.setSizeConstraint(QtWidgets.QLayout.SetFixedSize)
+        self.gridLayout_temp_select.setContentsMargins(0, 0, 0, 0)
+        self.gridLayout_temp_select.setSpacing(10)
+        self.gridLayout_temp_select.setObjectName("gridLayout_temp_select")
+        self.verticalLayout_temp.addLayout(self.gridLayout_temp_select)
+        # insert right below the File Selection box in the vertical splitter
+        ui.Selection_splitter.insertWidget(
+            ui.Selection_splitter.indexOf(ui.file_selection) + 1,
+            self.temperature_selection,
+        )
+
+    def refreshTemperatureCheckbox(self):
+        '''
+        issue #212: rebuild the temperature checkboxes from the
+        loaded database's resolved groups (Part-ID tags + MIR TST_TEMP).
+
+        Every group is checked by default, groups sort ascending with the
+        unresolved `T?` group last, and the whole group box hides unless
+        >= 2 groups resolve — single-temperature sessions stay untouched.
+        '''
+        # drop the old checkboxes
+        for cb in self.temp_cb_dict.values():
+            self._connectedCbs.discard(id(cb))
+            self.gridLayout_temp_select.removeWidget(cb)
+            cb.deleteLater()
+        self.temp_cb_dict = {}
+
+        groups = self.data_interface.getTemperatureGroups() if self.data_interface else []
+        if len(groups) < 2:
+            self.temperature_selection.hide()
+            return
+
+        dut_counts = self.data_interface.getTemperatureGroupCounts()
+        nrow = (len(groups) - 1) // self.CHECKBOX_PER_ROW + 1
+        for index, temp in enumerate(groups):
+            cb = QtWidgets.QCheckBox(self.temperature_selection)
+            cb.setText(format_temperature_group(temp))
+            # show the per-group DUT count on hover
+            count = dut_counts.get(temp, 0)
+            if temp is None:
+                cb.setToolTip(self.tr("[T?] %d DUTs without a resolvable temperature") % count)
+            else:
+                cb.setToolTip(self.tr("[T%s°C] %d DUTs") % (format_temperature_label(temp), count))
+            cb.setChecked(True)
+            row = index // self.CHECKBOX_PER_ROW
+            col = index % self.CHECKBOX_PER_ROW
+            self.gridLayout_temp_select.addWidget(cb, row, col)
+            self.temp_cb_dict[temp] = cb
+            if index == len(groups) - 1:
+                # resize the group box to show every row
+                selectionHeight = 50 + (cb.sizeHint().height() + 7) * nrow
+                self.temperature_selection.setMinimumHeight(selectionHeight)
+                self.temperature_selection.setMaximumHeight(selectionHeight)
+        self.temperature_selection.show()
+
+    def getCheckedTemperatures(self) -> list | None:
+        """The checked temperature groups (`None` members = the `T?` group),
+        or None when the selection is inactive — box hidden (≤ 1 group) or
+        no database. Used as the `checked_temps` contract of the
+        exclusion/split data path (issue #212)."""
+        if self.data_interface is None or not self.temp_cb_dict:
+            return None
+        checked = [temp for temp, cb in self.temp_cb_dict.items() if cb.isChecked()]
+        return sorted(checked, key=temperature_sort_key)
+
+    def _hasTemperatureFilter(self) -> bool:
+        """Whether some temperature group is unchecked while the split is
+        active (issue #212) — i.e. the temperature filter actually drops DUTs."""
+        checked = self.getCheckedTemperatures()
+        if checked is None:
+            return False
+        return len(checked) < len(self.temp_cb_dict)
+
     def refreshSiteCheckbox(self):
         '''
         Rebuild the Site checkboxes to match the sites of the loaded database.
@@ -1197,15 +1295,19 @@ class MyWindow(QtWidgets.QMainWindow):
         return "\n".join(lines)
 
     def _activeDutExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
-        """Combined manual + supersede + result-filter exclusion set for the views."""
+        """Combined manual + supersede + result-filter + temperature exclusion
+        set for the views (issue #212 rides the same pipeline)."""
         if self.data_interface is None:
             return None
         mode = self.getSupersedeMode()
         resultMode = self.getResultMode()
         excludeAborted = self.isExcludeAborted()
+        checkedTemps = self.getCheckedTemperatures()
+        tempActive = self._hasTemperatureFilter()
         if (
             mode != SupersedeMode.LATEST_ONLY
             and not self._hasResultFilter()
+            and not tempActive
             and not self.data_interface.hasManualDutExclusions()
         ):
             return None
@@ -1216,6 +1318,10 @@ class MyWindow(QtWidgets.QMainWindow):
             match_wafer_xy=self.isMatchWaferXY(),
             result_mode=resultMode,
             exclude_aborted=excludeAborted,
+            # issue #212: pass the checked set whenever the split is active —
+            # the union is empty when every group is checked, but the cache
+            # key still distinguishes the state for cheap re-lookups
+            checked_temps=checkedTemps if self.data_interface.hasTemperatureSplit() else None,
         )
 
     def _activeResultExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
@@ -1341,33 +1447,76 @@ class MyWindow(QtWidgets.QMainWindow):
     def updateDutSummaryTable(self):
         header = self.ui.dutInfoTable.horizontalHeader()
         header.setVisible(True)
-        
+
         self.proxyModel_tmodel_dut.setExcludedDuts(None)
         self.tmodel_dut.setKeepAllSuperseded(self.isKeepAllRuns())
+        # issue #212: the Temperature column resolves through
+        # the SAME resolver as every other view (records' per-DUT values —
+        # Part-ID tag wins, file TST_TEMP fallback); it exists only when
+        # >= 2 groups resolve, and its cache must reset when the custom
+        # regex changes (live re-resolution)
+        self.tmodel_dut.setTemperatureEnabled(self.data_interface.hasTemperatureSplit())
+        self.tmodel_dut.setTemperatureResolver(self._resolveDutTemperatureFor)
+        self.tmodel_dut.resetTemperatureCache()
         self.tmodel_dut.setQuery(QtSql.QSqlQuery(DUT_SUMMARY_QUERY, self.db_dut))
-        
+
         for column in range(0, header.count()):
-            if column in [DutTableColIndex.PartID, 
-                          DutTableColIndex.HeadSite, 
-                          DutTableColIndex.DutFlag]:
-                # PartID, Head-Site and DUT Flag
+            if column in [DutTableColIndex.PartID,
+                          DutTableColIndex.HeadSite,
+                          DutTableColIndex.DutFlag,
+                          DutTableColIndex.Temperature]:
+                # PartID, Head-Site, DUT Flag and Temperature
                 # column may be too long to display
                 mode = QHeaderView.ResizeMode.ResizeToContents
             else:
                 mode = QHeaderView.ResizeMode.Stretch
             header.setSectionResizeMode(column, mode)
-        
+
         # always hide dut index column
         self.ui.dutInfoTable.hideColumn(DutTableColIndex.DutIndex)
         # hide other columns under specific condition
         for hideCond, col in [(self.data_interface.num_files <= 1, DutTableColIndex.FileID),
                               (self.data_interface.noPartTXT, DutTableColIndex.PartText),
                               (self.data_interface.noWaferID, DutTableColIndex.WaferID),
-                              (self.data_interface.noWaferXY, DutTableColIndex.XYCOORD)]:
+                              (self.data_interface.noWaferXY, DutTableColIndex.XYCOORD),
+                              # issue #212: the Temperature column exists only
+                              # under the split — hide/show it explicitly in
+                              # BOTH directions so a previous session's
+                              # hidden-state cannot stick to the section
+                              (not self.data_interface.hasTemperatureSplit(), DutTableColIndex.Temperature)]:
             if hideCond:
                 self.ui.dutInfoTable.hideColumn(col)
             else:
                 self.ui.dutInfoTable.showColumn(col)
+
+    def _resolveDutTemperatureFor(self, fid: int, part_id: str | None) -> float | None:
+        """Issue #30 resolver for the DUT Summary Temperature column: the
+        same per-DUT value the records carry (Part-ID tag wins, the file's
+        recorded TST_TEMP covers untagged IDs)."""
+        if self.data_interface is None:
+            return None
+        part_id = str(part_id) if part_id else None
+        return resolve_dut_temperature(
+            part_id,
+            self.data_interface.getFileTemperatures().get(int(fid)),
+            self.data_interface.getPartIdPattern(),
+        )
+
+    def onPartIdTempRegexChanged(self):
+        """issue #212 (user ruling 9): the custom Part-ID
+        temperature regex applies LIVE — re-resolve every DUT's
+        temperature, re-run discovery, rebuild the Temperature Selection
+        checkboxes and refresh every view + the fail markers."""
+        if self.data_interface is None:
+            return
+        self.data_interface.refreshTemperatureResolution()
+        self.refreshTemperatureCheckbox()
+        # the DUT Summary Temperature column re-resolves (its cache reset
+        # rides updateDutSummaryTable via updateTabContent on the Info tab)
+        self.updateDutSummaryTable()
+        self.refreshTestList()
+        self.updateStatTableContent()
+        self.updateTabContent()
         
         
     def updateGDR_DTR_Table(self):
@@ -1474,12 +1623,14 @@ class MyWindow(QtWidgets.QMainWindow):
             supersedeMode = self.getSupersedeMode()
             matchWaferXY = self.isMatchWaferXY()
             keepAll = supersedeMode == SupersedeMode.KEEP_ALL
-            # (result filter, abort filter, manual-exclusion stamp) — any of
-            # them changing must refresh the views (issue #210)
+            # (result filter, abort filter, manual-exclusion stamp,
+            # temperature selection) — any of them changing must refresh
+            # the views (issue #210; temperatures ride the same key, #30)
             dutFilterKey = (
                 self.getResultMode(),
                 self.isExcludeAborted(),
                 self.data_interface.manualExclusionStamp,
+                self.getCheckedTemperatures(),
             )
 
             tabChanged = currentTab != self.preTab
@@ -1568,8 +1719,12 @@ class MyWindow(QtWidgets.QMainWindow):
             return "Fail"
         
         # check if cpk is lower than the threshold
+        # issue #212: when the temperature split is active the list covers
+        # every (fid, head, site, temperature) — the marker fires when ANY
+        # temperature's Cpk is low, never because of a mixed distribution
         cpkList = self.data_interface.getTestCpkList(
-            testTuple, selectFiles=selFiles, dut_exclusion=excl, include_superseded=keepAll
+            testTuple, selectFiles=selFiles, dut_exclusion=excl, include_superseded=keepAll,
+            select_temps=self.getCheckedTemperatures(),
         )
         for cpk in cpkList:
             if not np.isnan(cpk):
@@ -1673,6 +1828,14 @@ class MyWindow(QtWidgets.QMainWindow):
             chart = self.genPlot(
                 testTuple, head, selSites, tabType, selFiles,
                 dut_exclusion=excl, include_superseded=keepAll,
+                # issue #212: interactive Trend/Histo split by the viewer's
+                # checked temperature groups (None = no split, legacy shape)
+                select_temps=(
+                    self.getCheckedTemperatures()
+                    if tabType in (tab.Trend, tab.Histo)
+                    and self.data_interface.hasTemperatureSplit()
+                    else None
+                ),
             )
             if isinstance(chart, QtWidgets.QGraphicsView):
                 tabLayout.addWidget(chart)
@@ -1699,12 +1862,20 @@ class MyWindow(QtWidgets.QMainWindow):
         
         if tabType in [tab.Info, tab.Trend, tab.Histo, tab.PPQQ]:
             # get data
-            d = self.data_interface.getTestStatistics(selTests, 
-                                                      self.getCheckedHeads(), 
+            # issue #212: rows split per (file, temperature) on the
+            # Info/Trend/Histo tabs; PPQQ stays whole-population (legacy)
+            stat_temps = (
+                self.getCheckedTemperatures()
+                if tabType != tab.PPQQ and self.data_interface.hasTemperatureSplit()
+                else None
+            )
+            d = self.data_interface.getTestStatistics(selTests,
+                                                      self.getCheckedHeads(),
                                                       self.getCheckedSites(),
                                                       selFiles,
                                                       dut_exclusion=excl,
-                                                      include_superseded=keepAll)
+                                                      include_superseded=keepAll,
+                                                      select_temps=stat_temps)
             HHeader = d["HHeader"]
             indexOfFail = HHeader.index("Fail Num")
             indexOfCpk = HHeader.index("Cpk")
@@ -1737,7 +1908,9 @@ class MyWindow(QtWidgets.QMainWindow):
                                                          dut_exclusion=excl,
                                                          include_superseded=keepAll,
                                                          result_dropped=resExcl,
-                                                         manual_dropped=manExcl)
+                                                         manual_dropped=manExcl,
+                                                         # issue #212: rows split per (file, temperature)
+                                                         select_temps=self.getCheckedTemperatures())
             else:
                 # wafer tab
                 d = self.data_interface.getWaferStatistics(selTests,
@@ -1777,17 +1950,23 @@ class MyWindow(QtWidgets.QMainWindow):
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
         include_superseded: bool = False,
+        select_temps: list | None = None,
     ):
         '''
         testTuple: (test_num, pmr, test_name)
         For wafer: (wafer index, file id, wafer name)
         selectFiles: file ids checked in file_selection, the stacked wafer map
                      only aggregates these files
+        select_temps: issue #212 — the interactive tabs pass
+            the viewer's checked temperature groups to split Trend/Histo
+            into (file, temp) panels; report exports leave it None (the
+            filter-only parity rides `dut_exclusion` instead, per the spec)
         '''
         if tabType == tab.Trend:
             tdata = self.data_interface.getTrendChartData(
                 testTuple, head, selectSites, selectFiles,
                 dut_exclusion=dut_exclusion, include_superseded=include_superseded,
+                select_temps=select_temps,
             )
             tchart = TrendChart()
             tchart.setFileNames(self.data_interface.getFileNames())
@@ -1801,6 +1980,7 @@ class MyWindow(QtWidgets.QMainWindow):
             tdata = self.data_interface.getTrendChartData(
                 testTuple, head, selectSites, selectFiles,
                 dut_exclusion=dut_exclusion, include_superseded=include_superseded,
+                select_temps=select_temps,
             )
             hchart = HistoChart()
             hchart.setFileNames(self.data_interface.getFileNames())
@@ -2040,6 +2220,7 @@ class MyWindow(QtWidgets.QMainWindow):
             self.availableSites = self.data_interface.availableSites
             self.availableHeads = self.data_interface.availableHeads
             self.refreshFileCheckbox()
+            self.refreshTemperatureCheckbox()
             self.refreshHeadCheckbox()
             self.refreshSiteCheckbox()
             # update UI

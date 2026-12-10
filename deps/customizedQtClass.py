@@ -28,6 +28,7 @@ from PyQt5 import QtCore, QtWidgets, QtGui, QtSql
 from PyQt5.QtWidgets import QStyledItemDelegate
 from PyQt5.QtCore import Qt, QModelIndex, QSortFilterProxyModel, QAbstractProxyModel
 from deps.SharedSrc import *
+from deps.temperature import format_temperature_label  # issue #212
 from enum import IntEnum
 import numpy as np
 
@@ -118,6 +119,7 @@ class DutTableColIndex(IntEnum):
     WaferID = 9
     XYCOORD = 10
     DutFlag = 11
+    Temperature = 12  # issue #212: model-inserted, split-only
 
 
 class FileFilterProxyModel(QSortFilterProxyModel):
@@ -184,11 +186,17 @@ class DutSortFilter(FileFilterProxyModel):
                     case DutTableColIndex.HBIN | DutTableColIndex.SBIN:
                         # sort hbin / sbin
                         return int(textLeft.split(" ")[-1]) < int(textRight.split(" ")[-1])
-                
+
+                    case DutTableColIndex.Temperature:
+                        # issue #212: numeric sort of the raw
+                        # °C values; blanks (unresolved) fall through to
+                        # the default string compare below
+                        return float(textLeft) < float(textRight)
+
             except ValueError:
                 # use default string compare
                 pass
-            
+
         return super().lessThan(left, right)
     
     
@@ -304,6 +312,15 @@ class ColorSqlQueryModel(QtSql.QSqlQueryModel):
     def __init__(self, parent) -> None:
         super().__init__(parent)
         self.keepAllSuperseded: bool = False
+        # issue #212: model-inserted Temperature column
+        # (split-only). The resolver maps (fid, part_id) -> °C; the cache
+        # keys on (fid, part_id) since Part IDs repeat heavily in
+        # re-measured files. The DUT Flag column index is EXPLICIT (not
+        # columnCount()-1) because the inserted column breaks that
+        # assumption.
+        self.temperatureEnabled: bool = False
+        self.temperatureResolver = None
+        self._temperatureCache: dict[tuple[int, str], str] = {}
 
     def setKeepAllSuperseded(self, enabled: bool) -> None:
         if self.keepAllSuperseded == enabled:
@@ -313,28 +330,89 @@ class ColorSqlQueryModel(QtSql.QSqlQueryModel):
         cols = self.columnCount()
         if rows > 0 and cols > 0:
             self.dataChanged.emit(self.index(0, 0), self.index(rows - 1, cols - 1))
-        
+
+    def setTemperatureEnabled(self, enabled: bool) -> None:
+        """Show/hide the model-inserted Temperature column (issue #212).
+        `setQuery` resets the model, so the column is re-inserted there."""
+        self.temperatureEnabled = enabled
+
+    def setTemperatureResolver(self, resolver) -> None:
+        """Install `(fid, part_id) -> float °C | None` (issue #212)."""
+        self.temperatureResolver = resolver
+
+    def resetTemperatureCache(self) -> None:
+        """Drop the per-(fid, part_id) resolution cache — required on a
+        live custom-regex change so the column re-resolves."""
+        self._temperatureCache.clear()
+
+    def setQuery(self, *args) -> None:
+        super().setQuery(*args)
+        if self.temperatureEnabled:
+            # append the virtual Temperature column after every reset
+            self.insertColumn(int(DutTableColIndex.Temperature))
+
+    def headerData(self, section: int, orientation: QtCore.Qt.Orientation, role: int = QtCore.Qt.ItemDataRole.DisplayRole):
+        if (
+            self.temperatureEnabled
+            and orientation == QtCore.Qt.Orientation.Horizontal
+            and section == int(DutTableColIndex.Temperature)
+            and role == QtCore.Qt.ItemDataRole.DisplayRole
+        ):
+            return "Temperature"
+        return super().headerData(section, orientation, role)
+
+    def _temperatureDisplay(self, index: QtCore.QModelIndex):
+        """The raw numeric °C of one row (blank when unresolved), cached
+        per (fid, part_id) — matches the exporter's Temperature metadata
+        row semantics."""
+        fidIndex = super().index(index.row(), int(DutTableColIndex.FileID))
+        pidIndex = super().index(index.row(), int(DutTableColIndex.PartID))
+        fid = super().data(fidIndex, QtCore.Qt.ItemDataRole.DisplayRole)
+        pid = super().data(pidIndex, QtCore.Qt.ItemDataRole.DisplayRole)
+        key = (int(fid) if fid is not None else -1, str(pid) if pid is not None else "")
+        cached = self._temperatureCache.get(key)
+        if cached is not None:
+            return cached
+        resolved = ""
+        if self.temperatureResolver is not None:
+            temp = self.temperatureResolver(key[0], pid)
+            if temp is not None:
+                resolved = format_temperature_label(float(temp))
+        self._temperatureCache[key] = resolved
+        return resolved
+
     def data(self, index: QtCore.QModelIndex, role: int):
         if role == QtCore.Qt.ItemDataRole.TextAlignmentRole:
             # change default aligment to center
             return QtCore.Qt.AlignmentFlag.AlignCenter
 
+        # issue #212: the virtual Temperature column resolves
+        # its own display and never carries the flag coloring below
+        if (
+            self.temperatureEnabled
+            and index.column() == int(DutTableColIndex.Temperature)
+        ):
+            if role == QtCore.Qt.ItemDataRole.DisplayRole:
+                return self._temperatureDisplay(index)
+            return None
+
         if (
             self.keepAllSuperseded
             and role == QtCore.Qt.ItemDataRole.DisplayRole
-            and index.column() == super().columnCount() - 1
+            and index.column() == int(DutTableColIndex.DutFlag)
         ):
             raw = super().data(index, role)
             return resolve_superseded_flag_text(raw)
-        
-        if (role == QtCore.Qt.ItemDataRole.ForegroundRole or 
-            role == QtCore.Qt.ItemDataRole.BackgroundColorRole or 
+
+        if (role == QtCore.Qt.ItemDataRole.ForegroundRole or
+            role == QtCore.Qt.ItemDataRole.BackgroundColorRole or
             role == QtCore.Qt.ItemDataRole.ToolTipRole):
             # set row background, font color and tooltips according to flag status
-            
-            # get dut flag string, which is the 
-            # right most element of current row
-            dutFlagIndex = super().index(index.row(), super().columnCount()-1)
+
+            # get dut flag string from the (explicit) DUT Flag column —
+            # NOT columnCount()-1: the Temperature column is appended
+            # after it when the split is active (issue #212)
+            dutFlagIndex = super().index(index.row(), int(DutTableColIndex.DutFlag))
             dutFlag = super().data(dutFlagIndex, QtCore.Qt.ItemDataRole.DisplayRole)
             if self.keepAllSuperseded:
                 dutFlag = resolve_superseded_flag_text(dutFlag)
