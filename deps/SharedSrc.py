@@ -110,6 +110,7 @@ class GeneralConfig(BaseModel):
     id_type: str = Field("Number + Name", alias="Test Item Identifier")
     hide_inf: bool = Field(True, alias="Hide Infinite Value")
     vert_bar: bool = Field(False, alias="Vertical BarGraph")
+    part_id_temp_regex: str = Field("", alias="Part-ID Temp Regex")  # issue #212: custom Part-ID temperature tag pattern ("" = built-in grammar)
     file_symbols: dict[int, str] = Field(
         default_factory=lambda: {0: "o"},
         alias="File Symbols (Scatter Points)"
