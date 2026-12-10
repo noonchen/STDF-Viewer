@@ -322,6 +322,40 @@ class Ui_MainWindow(object):
         self.matchWaferXY_cb.setAttribute(QtCore.Qt.WA_AlwaysShowToolTips, True)
         self.matchWaferXY_cb.setObjectName("matchWaferXY_cb")
         self.gridLayout_dut_select.addWidget(self.matchWaferXY_cb, 1, 0, 1, 3)
+        # manual DUT exclusion badge + reset (issue #210), shown only when
+        # at least one DUT was excluded via the context menus
+        self.excludedDuts_lbl = QtWidgets.QLabel(self.dut_selection_tab)
+        self.excludedDuts_lbl.setObjectName("excludedDuts_lbl")
+        self.excludedDuts_lbl.setVisible(False)
+        self.gridLayout_dut_select.addWidget(self.excludedDuts_lbl, 1, 3, 1, 1)
+        self.excludedReset_btn = QtWidgets.QPushButton(self.dut_selection_tab)
+        self.excludedReset_btn.setObjectName("excludedReset_btn")
+        self.excludedReset_btn.setVisible(False)
+        self.gridLayout_dut_select.addWidget(self.excludedReset_btn, 1, 4, 1, 1)
+        # result filter row (issue #210): Pass / Fail / Exclude Aborted
+        self.resultAll_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultAll_rb.setObjectName("resultAll_rb")
+        self.resultPass_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultPass_rb.setObjectName("resultPass_rb")
+        self.resultFail_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultFail_rb.setObjectName("resultFail_rb")
+        # explicit button group, assigned BEFORE any setChecked() so the
+        # result radios keep their own exclusivity instead of joining the
+        # supersede trio's same-parent auto-exclusive group
+        self.resultModeGroup = QtWidgets.QButtonGroup(self.dut_selection_tab)
+        self.resultModeGroup.setObjectName("resultModeGroup")
+        self.resultModeGroup.addButton(self.resultAll_rb)
+        self.resultModeGroup.addButton(self.resultPass_rb)
+        self.resultModeGroup.addButton(self.resultFail_rb)
+        self.resultAll_rb.setChecked(True)
+        self.gridLayout_dut_select.addWidget(self.resultAll_rb, 2, 0, 1, 1)
+        self.gridLayout_dut_select.addWidget(self.resultPass_rb, 2, 1, 1, 1)
+        self.gridLayout_dut_select.addWidget(self.resultFail_rb, 2, 2, 1, 1)
+        self.excludeAborted_cb = QtWidgets.QCheckBox(self.dut_selection_tab)
+        self.excludeAborted_cb.setChecked(False)
+        self.excludeAborted_cb.setAttribute(QtCore.Qt.WA_AlwaysShowToolTips, True)
+        self.excludeAborted_cb.setObjectName("excludeAborted_cb")
+        self.gridLayout_dut_select.addWidget(self.excludeAborted_cb, 2, 3, 1, 1)
         self.horizontalLayout_dut_hspacer.addLayout(self.gridLayout_dut_select)
         spacerItem_dut_h = QtWidgets.QSpacerItem(30, 20, QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum)
         self.horizontalLayout_dut_hspacer.addItem(spacerItem_dut_h)
@@ -671,6 +705,8 @@ class Ui_MainWindow(object):
         self.actionFailMarker.setObjectName("actionFailMarker")
         self.actionReadDutData_DS = QtWidgets.QAction(MainWindow)
         self.actionReadDutData_DS.setObjectName("actionReadDutData_DS")
+        self.actionExcludeDut_DS = QtWidgets.QAction(MainWindow)
+        self.actionExcludeDut_DS.setObjectName("actionExcludeDut_DS")
         self.actionReadDutData_TS = QtWidgets.QAction(MainWindow)
         self.actionReadDutData_TS.setObjectName("actionReadDutData_TS")
         self.actionLoad_Session = QtWidgets.QAction(MainWindow)
@@ -755,6 +791,50 @@ class Ui_MainWindow(object):
                 "Non-wafer DUTs without (X, Y) coordinates still match by PART_ID.",
             )
         )
+        self.excludedDuts_lbl.setText(_translate("MainWindow", "Excluded: 0"))
+        self.excludedReset_btn.setText(_translate("MainWindow", "Reset"))
+        self.excludedReset_btn.setToolTip(
+            _translate(
+                "MainWindow",
+                "Clear the manual DUT exclusion set and restore every hidden DUT in all views.\n"
+                "Excluded DUTs were removed with the \"Exclude selected DUT(s)\" context menu\n"
+                "of the DUT Summary table, Trend / Histogram charts or Wafer Map dies.",
+            )
+        )
+        self.resultAll_rb.setText(_translate("MainWindow", "All"))
+        self.resultAll_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Show every DUT regardless of its Pass/Fail result (default behavior).",
+            )
+        )
+        self.resultPass_rb.setText(_translate("MainWindow", "Pass Only"))
+        self.resultPass_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only DUTs that passed all tests.\n"
+                "Prevents catastrophic open/short fails from stretching the Trend / Histogram\n"
+                "Y-axis ranges and from skewing Cpk, St. Dev. and capability statistics.",
+            )
+        )
+        self.resultFail_rb.setText(_translate("MainWindow", "Fail Only"))
+        self.resultFail_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only DUTs that failed all tests.\n"
+                "Isolates the failing population for bin / die-coordinate analysis.",
+            )
+        )
+        self.excludeAborted_cb.setText(_translate("MainWindow", "Exclude Aborted"))
+        self.excludeAborted_cb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Hide incomplete runs from every view: DUTs flagged with an abnormal end of testing\n"
+                "(PRR.PART_FLG bit 2) and DUTs with an Unknown / invalid pass-fail flag.\n"
+                "Purely client-side — no data is lost, uncheck to restore them.",
+            )
+        )
+        self.actionExcludeDut_DS.setText(_translate("MainWindow", "Exclude selected DUT(s)"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.fileInfoPage), _translate("MainWindow", "File Info"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.dutInfoPage), _translate("MainWindow", "DUT Summary"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.rawDataPage), _translate("MainWindow", "Test Summary"))

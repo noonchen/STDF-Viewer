@@ -16,12 +16,15 @@ import os, itertools
 import numpy as np
 from deps.DatabaseFetcherRust import DatabaseFetcherRust
 from deps.dut_supersede import (
+    ResultMode,
+    SupersedeMode,
     build_dut_records,
     compute_bin_stats,
     compute_dut_counts,
     compute_dut_counts_on_conditions,
     compute_latest_fid_ranks,
     compute_latest_only_exclusions,
+    compute_result_exclusions,
     compute_stacked_wafer,
     compute_wafer_coords,
     resolve_superseded_flag_text,
@@ -97,14 +100,25 @@ class DataInterface:
         self._waferIndexMap: dict[tuple[int, int], int] | None = None
         self._dutRecordsCache: dict | None = None
         self._latestExclusionCache: dict[tuple[int, ...], dict[int, set[int]]] = {}
+        # issue #210 result filter + manual DUT exclusion set.
+        # The stamp invalidates `getActiveDutExclusions` cache keys whenever
+        # the manual set mutates; it is never reset so a stale selection
+        # tracker cannot mistake a cleared set for the old one.
+        self._manualDutExclusions: dict[int, set[int]] = {}
+        self._manualExclusionStamp: int = 0
+        self._dutExclusionCache: dict[tuple[int, ...], dict[int, set[int]]] = {}
 
         
     def loadDatabase(self):
         if not os.path.isfile(self.dbPath):
             raise ValueError("Invalid database path")
-        
+
         self._dutRecordsCache = None
         self._latestExclusionCache = {}
+        self._dutExclusionCache = {}
+        # a new database invalidates every manual exclusion of the previous one
+        self._manualDutExclusions = {}
+        self._manualExclusionStamp += 1
         self.DatabaseFetcher.connectDB(self.dbPath)
         self.dbConnected = True
         self.file_paths = self.DatabaseFetcher.file_paths
@@ -141,11 +155,15 @@ class DataInterface:
             self.dbConnected = False
         self._dutRecordsCache = None
         self._latestExclusionCache = {}
+        self._dutExclusionCache = {}
+        self._manualDutExclusions = {}
+        self._manualExclusionStamp += 1
 
     def setMergeMode(self, is_merged: bool | None):
         """Record whether files were loaded via the Merge utility."""
         self._mergeMode = is_merged
         self._latestExclusionCache = {}
+        self._dutExclusionCache = {}
 
     def isMergeMode(self) -> bool | None:
         """Return whether the loaded session came from the Merge utility."""
@@ -156,6 +174,7 @@ class DataInterface:
         self._waferIndexMap = wafer_index_map
         self._dutRecordsCache = None
         self._latestExclusionCache = {}
+        self._dutExclusionCache = {}
 
     def _getDutRecords(self) -> dict:
         if self._dutRecordsCache is None:
@@ -195,6 +214,153 @@ class DataInterface:
         )
         self._latestExclusionCache[key] = excl
         return excl
+
+    # ------------------------------------------------------------------
+    # issue #210 — result filter + manual DUT exclusion
+    # ------------------------------------------------------------------
+
+    @property
+    def manualExclusionStamp(self) -> int:
+        """Version of the manual exclusion set; changes whenever it mutates."""
+        return self._manualExclusionStamp
+
+    def hasManualDutExclusions(self) -> bool:
+        """Whether any DUT was manually excluded (issue #210)."""
+        return bool(self._manualDutExclusions)
+
+    def getManualDutExclusions(self, selectFiles: list[int] | None = None) -> dict[int, set[int]]:
+        """Copy of the manual exclusion set `{fid: {dutIndex}}`, restricted to `selectFiles`."""
+        fids = None if selectFiles is None else set(selectFiles)
+        return {
+            fid: set(duts)
+            for fid, duts in self._manualDutExclusions.items()
+            if fids is None or fid in fids
+        }
+
+    def addManualDutExclusions(self, pairs) -> int:
+        """Add `(fid, dutIndex)` pairs to the manual exclusion set; return how many were new."""
+        added = 0
+        for fid, dut in pairs:
+            fid_int, dut_int = int(fid), int(dut)
+            if fid_int < 0 or fid_int >= self.num_files:
+                continue
+            duts = self._manualDutExclusions.setdefault(fid_int, set())
+            if dut_int not in duts:
+                duts.add(dut_int)
+                added += 1
+        if added:
+            self._manualExclusionStamp += 1
+            self._dutExclusionCache = {}
+        return added
+
+    def clearManualDutExclusions(self) -> int:
+        """Drop every manual exclusion; return how many DUTs were restored."""
+        removed = sum(len(duts) for duts in self._manualDutExclusions.values())
+        if removed:
+            self._manualDutExclusions = {}
+            self._manualExclusionStamp += 1
+            self._dutExclusionCache = {}
+        return removed
+
+    def getManualDutExclusionDetails(self) -> list[tuple[int, int, str]]:
+        """Return `(fid, dutIndex, "#dutIndex (part id)")` labels for the manual exclusion set.
+
+        Powers the `Excluded: N` badge tooltip in the DUT Selection tab.
+        """
+        details: list[tuple[int, int, str]] = []
+        if not self._manualDutExclusions:
+            return details
+        records = self._getDutRecords()
+        for fid, duts in sorted(self._manualDutExclusions.items()):
+            if fid < 0 or fid >= self.num_files:
+                continue
+            rec_map = {rec.dut_index: rec for rec in records.get(fid, ())}
+            for dut in sorted(duts):
+                rec = rec_map.get(dut)
+                part = f" ({rec.part_id})" if rec is not None and rec.part_id else ""
+                details.append((fid, dut, f"DUT #{dut}{part}"))
+        return details
+
+    def getResultExclusions(
+        self,
+        selectFiles: list[int],
+        include_superseded: bool = False,
+        result_mode: ResultMode = ResultMode.ALL,
+        exclude_aborted: bool = False,
+    ) -> dict[int, set[int]]:
+        """Compute (and cache) the result-filter subset `{fid: {excluded_dut_index}}`.
+
+        Returned separately from `getActiveDutExclusions` so the File Info /
+        Bin / Wafer counters can drop filtered DUTs from every bucket instead
+        of mislabeling them as "Superseded".
+        """
+        if not self.dbConnected or not selectFiles:
+            return {}
+        if result_mode == ResultMode.ALL and not exclude_aborted:
+            return {}
+        fids_key = tuple(sorted(set(selectFiles)))
+        key = ("result", fids_key, bool(include_superseded), str(result_mode), bool(exclude_aborted))
+        cached = self._dutExclusionCache.get(key)
+        if cached is not None:
+            return cached
+        excl = compute_result_exclusions(
+            self._getDutRecords(),
+            fids_key,
+            result_mode,
+            exclude_aborted=exclude_aborted,
+            include_superseded=include_superseded,
+        )
+        self._dutExclusionCache[key] = excl
+        return excl
+
+    def getActiveDutExclusions(
+        self,
+        selectFiles: list[int],
+        supersede_mode: SupersedeMode = SupersedeMode.DEFAULT,
+        match_wafer_xy: bool = False,
+        result_mode: ResultMode = ResultMode.ALL,
+        exclude_aborted: bool = False,
+    ) -> dict[int, set[int]]:
+        """Combined exclusion set `{fid: {excluded_dut_index}}` feeding every view.
+
+        Union of the manual exclusion set (issue #210), the Latest Only
+        supersede map (issue #208, only when `supersede_mode` is LATEST_ONLY)
+        and the Pass/Fail/Aborted result filter (issue #210, classified against
+        the raw PART_FLG status in Keep All R&R mode).
+        """
+        if not self.dbConnected or not selectFiles:
+            return {}
+        fids_key = tuple(sorted(set(selectFiles)))
+        key = (
+            "active",
+            fids_key,
+            str(supersede_mode),
+            bool(match_wafer_xy),
+            str(result_mode),
+            bool(exclude_aborted),
+            self._manualExclusionStamp,
+        )
+        cached = self._dutExclusionCache.get(key)
+        if cached is not None:
+            return cached
+        merged: dict[int, set[int]] = {
+            fid: set(duts) for fid, duts in self._manualDutExclusions.items() if fid in fids_key
+        }
+        if supersede_mode == SupersedeMode.LATEST_ONLY:
+            for fid, duts in self.getLatestOnlyExclusions(
+                fids_key, match_wafer_xy=match_wafer_xy
+            ).items():
+                merged.setdefault(fid, set()).update(duts)
+        if result_mode != ResultMode.ALL or exclude_aborted:
+            for fid, duts in self.getResultExclusions(
+                fids_key,
+                include_superseded=(supersede_mode == SupersedeMode.KEEP_ALL),
+                result_mode=result_mode,
+                exclude_aborted=exclude_aborted,
+            ).items():
+                merged.setdefault(fid, set()).update(duts)
+        self._dutExclusionCache[key] = merged
+        return merged
         
         
     def getFileNames(self) -> list:
@@ -205,6 +371,8 @@ class DataInterface:
         self,
         dut_exclusion: dict | None = None,
         include_superseded: bool = False,
+        result_dropped: dict | None = None,
+        manual_dropped: dict | None = None,
     ) -> list:
         # if database is not exist,
         # return a empty list instead
@@ -212,12 +380,19 @@ class DataInterface:
             return []
         dut_counts = (
             self.DatabaseFetcher.getDUTCountDict()
-            if dut_exclusion is None and not include_superseded
+            if (
+                dut_exclusion is None
+                and not include_superseded
+                and result_dropped is None
+                and manual_dropped is None
+            )
             else compute_dut_counts(
                 self._getDutRecords(),
                 self.num_files,
                 dut_exclusion or {},
                 include_superseded=include_superseded,
+                result_dropped=result_dropped,
+                manual_dropped=manual_dropped,
             )
         )
         rows = buildFileMetaData(
@@ -789,6 +964,8 @@ class DataInterface:
         selectFiles: list[int],
         dut_exclusion: dict | None = None,
         include_superseded: bool = False,
+        result_dropped: dict | None = None,
+        manual_dropped: dict | None = None,
     ):
         '''
         Generate HBIN/SBIN distribution of selected heads and sites
@@ -808,10 +985,15 @@ class DataInterface:
         rowList = []
         ## maxLen
         maxLen = 0
-        use_records = dut_exclusion is not None or include_superseded
+        use_records = (
+            dut_exclusion is not None
+            or include_superseded
+            or result_dropped is not None
+            or manual_dropped is not None
+        )
         records = self._getDutRecords() if use_records else None
         excl = dut_exclusion or {}
-        
+
         default_order = [["H", "S"], selectHeads, selectSites, selectFiles]
         for binType, head, site, fid in itertools.product(*default_order):
             isHbin: bool = binType == "H"
@@ -835,6 +1017,8 @@ class DataInterface:
                 counts = compute_dut_counts_on_conditions(
                     records, head, site, -1, fid, excl,
                     include_superseded=include_superseded,
+                    result_dropped=result_dropped,
+                    manual_dropped=manual_dropped,
                 )
             totalBinCnt = sum([cntList[fid] for _, cntList in binSummary.items()])
             row = []
@@ -842,7 +1026,7 @@ class DataInterface:
             pass_rate = 100*counts[0]/(counts[0]+counts[1]) if (counts[0]+counts[1]) > 0 else np.nan
             row.append((f"Yield: {pass_rate:.2f}%", -1, isHbin))
             row.append((f"Total: {sum(counts)}", -1, isHbin))
-            for (n, c) in zip(["Pass", "Failed", "Unknown", "Superseded"], counts):
+            for (n, c) in zip(["Pass", "Failed", "Unknown", "Superseded", "Excluded"], counts):
                 row.append((f"{n}: {c}", -1, isHbin))
             # iter thru binSummary, calculate percentage of each bin
             for bin_num in sorted(binSummary.keys()):
@@ -867,6 +1051,8 @@ class DataInterface:
         selectSites: list[int],
         dut_exclusion: dict | None = None,
         include_superseded: bool = False,
+        result_dropped: dict | None = None,
+        manual_dropped: dict | None = None,
     ):
         '''
         Generate wafer statistics and SBIN distribution
@@ -885,10 +1071,15 @@ class DataInterface:
         rowList = []
         ## maxLen
         maxLen = 0
-        use_records = dut_exclusion is not None or include_superseded
+        use_records = (
+            dut_exclusion is not None
+            or include_superseded
+            or result_dropped is not None
+            or manual_dropped is not None
+        )
         records = self._getDutRecords() if use_records else None
         excl = dut_exclusion or {}
-        
+
         for waferTuple, site in itertools.product(waferTuples, selectSites):
             waferIndex, fid, _ = waferTuple
             if waferIndex == -1:
@@ -910,6 +1101,8 @@ class DataInterface:
                 counts = compute_dut_counts_on_conditions(
                     records, -1, site, waferIndex, fid, excl,
                     include_superseded=include_superseded,
+                    result_dropped=result_dropped,
+                    manual_dropped=manual_dropped,
                 )
             totalDies = sum([len(xyDict["x"]) for xyDict in coordsDict.values()])
             row = []
@@ -917,7 +1110,7 @@ class DataInterface:
             pass_rate = 100*counts[0]/(counts[0]+counts[1]) if (counts[0]+counts[1]) > 0 else np.nan
             row.append((f"Yield: {pass_rate:.2f}%", -1, False))
             row.append((f"Total: {sum(counts)}", -1, False))
-            for (n, c) in zip(["Pass", "Failed", "Unknown", "Superseded"], counts):
+            for (n, c) in zip(["Pass", "Failed", "Unknown", "Superseded", "Excluded"], counts):
                 row.append((f"{n}: {c}", -1, False))
             # add wafer infos
             for k in ["WAFER_ID", "FABWF_ID", "FRAME_ID", "MASK_ID"]:

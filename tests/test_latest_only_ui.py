@@ -22,6 +22,7 @@ from PyQt5 import QtCore, QtGui, QtSql, QtWidgets
 
 from deps.customizedQtClass import ColorSqlQueryModel, DutSortFilter
 from deps.DataInterface import DataInterface, apply_dut_exclusion
+from deps.dut_supersede import ResultMode, SupersedeMode
 from deps.SharedSrc import DUT_SUMMARY_QUERY, FAIL_DUT_COLOR, OVRD_DUT_COLOR, REC
 from deps.ui.stdfViewer_MainWindows import Ui_MainWindow
 
@@ -708,6 +709,7 @@ class TestQtDutSelectionUiAndFilter:
             assert widget.toolTip()
         win.deleteLater()
 
+
     def test_color_sql_query_model_decodes_superseded_rows_in_keep_all_mode(self, qapp, tmp_path):
         del qapp
         db_path = str(tmp_path / "color_model.db")
@@ -787,3 +789,342 @@ class TestQtDutSelectionUiAndFilter:
         # Toggle OFF restores all rows
         proxy.setExcludedDuts(None)
         assert proxy.rowCount() == 3
+
+
+def _result_filter_db(tmp_path):
+    """Two files with one DUT of each result kind for the issue #210 filters.
+
+    File 0: DUT 1 pass, DUT 2 fail, DUT 3 unknown (bit 4), DUT 4 aborted fail (bits 2+3)
+    File 1: DUT 1 pass, DUT 2 fail, DUT 3 pass, DUT 4 unknown (bit 4)
+    """
+
+    def populate(conn: sqlite3.Connection):
+        conn.executemany(
+            "INSERT INTO File_List VALUES (?, ?, ?, '', '', '', '')",
+            [
+                (0, 0, "/tmp/result_a.stdf"),
+                (1, 0, "/tmp/result_b.stdf"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO File_Info VALUES (?, ?, ?, ?)",
+            [
+                (0, 0, "BYTE_ORD", "Little endian"),
+                (1, 0, "BYTE_ORD", "Little endian"),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO Bin_Info VALUES (?, ?, ?, ?, ?)",
+            [
+                (fid, btype, num, f"BIN{num}", "P" if num != 2 else "F")
+                for fid in (0, 1)
+                for btype in ("H", "S")
+                for num in (1, 2, 3, 4)
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO Dut_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (0, 1, 0, 1, 1, 10, "PA1", "", 1, 1, 0x00, None, None, None, 0),
+                (0, 1, 0, 2, 1, 10, "PB2", "", 2, 2, 0x08, None, None, None, 0),
+                (0, 1, 0, 3, 1, 10, "PC3", "", 3, 3, 0x10, None, None, None, 0),
+                (0, 1, 0, 4, 1, 10, "PD4", "", 4, 4, 0x0C, None, None, None, 0),
+                (1, 1, 0, 1, 1, 10, "PE1", "", 1, 1, 0x00, None, None, None, 0),
+                (1, 1, 0, 2, 1, 10, "PF2", "", 2, 2, 0x08, None, None, None, 0),
+                (1, 1, 0, 3, 1, 10, "PG3", "", 1, 1, 0x00, None, None, None, 0),
+                (1, 1, 0, 4, 1, 10, "PH4", "", 4, 4, 0x10, None, None, None, 0),
+            ],
+        )
+        # Test 100 "VDD" (PTR): Fid 0 TEST_ID=1, Fid 1 TEST_ID=2
+        conn.executemany(
+            "INSERT INTO Test_Info VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (0, 1, 100, int(REC.PTR), "VDD", 0, 0.5, 2.0, "V", 0, 1, 0, 0, None, None, "", ""),
+                (1, 2, 100, int(REC.PTR), "VDD", 0, 0.5, 2.0, "V", 0, 1, 0, 0, None, None, "", ""),
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO PTR_Data VALUES (?, ?, ?, ?)",
+            [
+                (1, 1, 1.2, 0),
+                (2, 1, 9.9, 0x88),  # failed
+                (3, 1, 1.3, 0),
+                (4, 1, 1.4, 0),
+                (1, 2, 1.2, 0),
+                (2, 2, 9.9, 0x88),  # failed
+                (3, 2, 1.1, 0),
+                (4, 2, 1.4, 0),
+            ],
+        )
+
+    return _create_db(str(tmp_path / "result_filter.db"), populate)
+
+
+def _active_excl(di, fids, supersede_mode=SupersedeMode.DEFAULT, result_mode=ResultMode.ALL, exclude_aborted=False):
+    return di.getActiveDutExclusions(
+        fids,
+        supersede_mode=supersede_mode,
+        result_mode=result_mode,
+        exclude_aborted=exclude_aborted,
+    )
+
+
+class TestDataInterfaceResultFilter:
+    def test_pass_fail_exclude_aborted_file_info_buckets_and_views(self, tmp_path):
+        di = _result_filter_db(tmp_path)
+        try:
+            test_tup = (100, 0, "VDD")
+            fids = [0, 1]
+
+            # --- baseline: every DUT visible ---
+            meta = di.getFileMetaData()
+            assert _meta_row(meta, "DUTs Tested: ") == ["4", "4"]
+            assert _meta_row(meta, "DUTs Passed: ") == ["1", "2"]
+            assert _meta_row(meta, "DUTs Failed: ") == ["2", "1"]
+            assert _meta_row(meta, "DUTs Unknown: ") == ["1", "1"]
+            assert di.checkTestPassFail(test_tup) is False
+
+            # --- Pass Only: fails AND unknowns dropped from every bucket ---
+            excl = _active_excl(di, fids, result_mode=ResultMode.PASS_ONLY)
+            assert excl == {0: {2, 3, 4}, 1: {2, 4}}
+            res = di.getResultExclusions(fids, result_mode=ResultMode.PASS_ONLY)
+            meta = di.getFileMetaData(dut_exclusion=excl, result_dropped=res)
+            # Total keeps counting every record; filtered DUTs surface in "Excluded"
+            assert _meta_row(meta, "DUTs Tested: ") == ["4", "4"]
+            assert _meta_row(meta, "DUTs Passed: ") == ["1", "2"]
+            assert _meta_row(meta, "DUTs Failed: ") == ["0", "0"]
+            assert _meta_row(meta, "DUTs Unknown: ") == ["0", "0"]
+            # filtered DUTs must NOT be mislabeled as "Superseded"
+            assert _meta_row(meta, "DUTs Superseded: ") == ["0", "0"]
+            assert _meta_row(meta, "DUTs Excluded: ") == ["3", "2"]
+
+            # Test Statistics & Trend & Test Data table honor the filter
+            stats = di.getTestStatistics([test_tup], [1], [-1], fids, dut_exclusion=excl)
+            fail_col = stats["HHeader"].index("Fail Num")
+            assert stats["Rows"][1][fail_col] == "0"
+            trend = di.getTrendChartData(test_tup, 1, [-1], fids, dut_exclusion=excl)
+            assert trend["Data"][0][-1]["dutList"].tolist() == [1]
+            assert sorted(trend["Data"][1][-1]["dutList"].tolist()) == [1, 3]
+            td_table = di.getTestDataTableContent([test_tup], [1], [-1], fids, dut_exclusion=excl)
+            assert td_table["VHeader"] == ["File0 #1", "File1 #1", "File1 #3"]
+
+            # Fail Marker passes once the failing DUTs are filtered out
+            assert di.checkTestPassFail(test_tup, selectFiles=fids, dut_exclusion=excl) is True
+
+            # --- Fail Only: passes and unknowns dropped ---
+            excl = _active_excl(di, fids, result_mode=ResultMode.FAIL_ONLY)
+            assert excl == {0: {1, 3}, 1: {1, 3, 4}}
+            res = di.getResultExclusions(fids, result_mode=ResultMode.FAIL_ONLY)
+            meta = di.getFileMetaData(dut_exclusion=excl, result_dropped=res)
+            # File 0 keeps DUT 2 (fail) and DUT 4 (aborted but still failed)
+            assert _meta_row(meta, "DUTs Tested: ") == ["4", "4"]
+            assert _meta_row(meta, "DUTs Failed: ") == ["2", "1"]
+            assert _meta_row(meta, "DUTs Passed: ") == ["0", "0"]
+            assert _meta_row(meta, "DUTs Excluded: ") == ["2", "3"]
+
+            # --- Exclude Aborted alone: aborted bit (bit 2) + Unknown dropped ---
+            excl = _active_excl(di, fids, exclude_aborted=True)
+            assert excl == {0: {3, 4}, 1: {4}}
+            res = di.getResultExclusions(fids, exclude_aborted=True)
+            meta = di.getFileMetaData(dut_exclusion=excl, result_dropped=res)
+            assert _meta_row(meta, "DUTs Tested: ") == ["4", "4"]
+            assert _meta_row(meta, "DUTs Passed: ") == ["1", "2"]
+            assert _meta_row(meta, "DUTs Failed: ") == ["1", "1"]
+            assert _meta_row(meta, "DUTs Excluded: ") == ["2", "1"]
+
+            # --- Bin Statistics cards honor the result filter ---
+            excl = _active_excl(di, fids, result_mode=ResultMode.PASS_ONLY)
+            res = di.getResultExclusions(fids, result_mode=ResultMode.PASS_ONLY)
+            bin_stats = di.getBinStatistics(
+                [1], [-1], fids, dut_exclusion=excl, result_dropped=res
+            )
+            # Row 0 = File 0 Hardware Bin: only the passing DUT 1 remains
+            f0_cells = [cell[0] for cell in bin_stats["Rows"][0]]
+            assert "Total: 4" in f0_cells
+            assert "Pass: 1" in f0_cells
+            assert "Failed: 0" in f0_cells
+            assert "Unknown: 0" in f0_cells
+            assert "Superseded: 0" in f0_cells
+            assert "Excluded: 3" in f0_cells
+
+            # --- result filter OFF leaves every view untouched ---
+            assert _active_excl(di, fids) == {}
+            assert di.getResultExclusions(fids) == {}
+            assert di.getFileMetaData() == di.getFileMetaData(dut_exclusion=None, result_dropped=None)
+        finally:
+            di.close()
+
+    def test_keep_all_result_filter_classifies_superseded_runs(self, tmp_path):
+        di = _result_filter_db(tmp_path)
+        try:
+            fids = [0, 1]
+            # Make File 0 DUT 1 STDF-superseded in place: re-insert with Supersede=1
+            conn = sqlite3.connect(di.dbPath)
+            conn.execute("UPDATE Dut_Info SET Supersede=1 WHERE Fid=0 AND DUTIndex=1")
+            conn.commit()
+            conn.close()
+            di._dutRecordsCache = None  # force re-parse of the flag text
+            di._latestExclusionCache = {}
+            di._dutExclusionCache = {}
+
+            # Keep All: superseded pass run counts as a pass and stays in Pass Only
+            excl = di.getActiveDutExclusions(
+                fids, supersede_mode=SupersedeMode.KEEP_ALL, result_mode=ResultMode.PASS_ONLY
+            )
+            assert 1 not in excl.get(0, set())
+
+            # Default: the STDF-superseded run is excluded by the result filter
+            excl = di.getActiveDutExclusions(
+                fids, supersede_mode=SupersedeMode.DEFAULT, result_mode=ResultMode.PASS_ONLY
+            )
+            assert 1 in excl.get(0, set())
+        finally:
+            di.close()
+
+    def test_manual_exclusion_lifecycle_and_composability(self, tmp_path):
+        di = _open_mode_db(tmp_path)
+        try:
+            fids = [0, 1]
+            assert di.hasManualDutExclusions() is False
+
+            # Manual exclusion works without any supersede mode (DEFAULT)
+            added = di.addManualDutExclusions([(0, 2)])
+            assert added == 1
+            assert di.hasManualDutExclusions() is True
+            stamp_after_add = di.manualExclusionStamp
+            assert stamp_after_add > 0
+            assert _active_excl(di, fids) == {0: {2}}
+
+            # File Info: File 0 DUT 2 (SN2) surfaces in the Excluded row
+            meta = di.getFileMetaData(
+                dut_exclusion=_active_excl(di, fids),
+                manual_dropped=di.getManualDutExclusions(fids),
+            )
+            assert _meta_row(meta, "DUTs Tested: ") == ["2", "2"]
+            assert _meta_row(meta, "DUTs Passed: ") == ["1", "1"]
+            assert _meta_row(meta, "DUTs Excluded: ") == ["1", "0"]
+
+            # Duplicates add nothing and do not bump the stamp
+            assert di.addManualDutExclusions([(0, 2), (0, 2)]) == 0
+            assert di.manualExclusionStamp == stamp_after_add
+
+            # Composable with Latest Only: manual ∪ supersede map
+            latest = di.getLatestOnlyExclusions(fids)
+            assert latest == {1: {1}}
+            assert _active_excl(di, fids, supersede_mode=SupersedeMode.LATEST_ONLY) == {
+                0: {2},
+                1: {1},
+            }
+
+            # Manual exclusions of unchecked files stay pending but inactive
+            assert _active_excl(di, [1]) == {}
+
+            # Details feed the badge tooltip
+            details = di.getManualDutExclusionDetails()
+            assert details == [(0, 2, "DUT #2 (SN2)")]
+
+            # Reset restores everything and bumps the stamp
+            assert di.clearManualDutExclusions() == 1
+            assert di.manualExclusionStamp > stamp_after_add
+            assert di.hasManualDutExclusions() is False
+            assert _active_excl(di, fids, supersede_mode=SupersedeMode.LATEST_ONLY) == latest
+        finally:
+            di.close()
+
+    def test_manual_exclusion_survives_cache_and_updates_views(self, tmp_path):
+        di = _result_filter_db(tmp_path)
+        try:
+            fids = [0, 1]
+            test_tup = (100, 0, "VDD")
+            di.addManualDutExclusions([(0, 2), (1, 1)])
+            excl = _active_excl(di, fids)
+            assert excl == {0: {2}, 1: {1}}
+            meta = di.getFileMetaData(
+                dut_exclusion=excl, manual_dropped=di.getManualDutExclusions(fids)
+            )
+            assert _meta_row(meta, "DUTs Tested: ") == ["4", "4"]
+            assert _meta_row(meta, "DUTs Excluded: ") == ["1", "1"]
+            stats = di.getTestStatistics([test_tup], [1], [-1], fids, dut_exclusion=excl)
+            fail_col = stats["HHeader"].index("Fail Num")
+            # only File 1 DUT 2 fails and it was NOT excluded -> Fail Num stays 1
+            assert stats["Rows"][1][fail_col] == "1"
+
+            # combining manual + result filter in one active map
+            excl = di.getActiveDutExclusions(
+                fids, supersede_mode=SupersedeMode.DEFAULT, result_mode=ResultMode.FAIL_ONLY
+            )
+            # manual: File0 DUT2 / File1 DUT1; FAIL_ONLY drops passes & unknowns
+            assert excl == {0: {1, 2, 3}, 1: {1, 3, 4}}
+        finally:
+            di.close()
+
+
+class TestResultFilterQtUi:
+    def test_dut_selection_tab_result_filter_controls_and_tooltips(self, qapp):
+        del qapp
+        win = QtWidgets.QMainWindow()
+        ui = Ui_MainWindow()
+        ui.setupUi(win)
+
+        # Result filter radios: All is the default, independent of the supersede trio
+        assert ui.resultAll_rb.text() == "All"
+        assert ui.resultAll_rb.isChecked() is True
+        assert ui.resultPass_rb.text() == "Pass Only"
+        assert ui.resultFail_rb.text() == "Fail Only"
+        assert ui.excludeAborted_cb.text() == "Exclude Aborted"
+        assert ui.excludeAborted_cb.isChecked() is False
+        assert ui.excludeAborted_cb.testAttribute(QtCore.Qt.WA_AlwaysShowToolTips) is True
+
+        # own QButtonGroup: clicking Pass Only unchecks All but leaves "Default" alone
+        ui.resultPass_rb.setChecked(True)
+        assert ui.resultAll_rb.isChecked() is False
+        assert ui.resultFail_rb.isChecked() is False
+        assert ui.supersedeDefault_rb.isChecked() is True
+        # and vice versa: switching the supersede mode keeps the result filter
+        ui.supersedeLatest_rb.setChecked(True)
+        assert ui.resultPass_rb.isChecked() is True
+
+        # manual exclusion badge + Reset exist but start hidden
+        assert ui.excludedDuts_lbl.text() == "Excluded: 0"
+        assert ui.excludedDuts_lbl.isVisibleTo(win) is False
+        assert ui.excludedReset_btn.isVisibleTo(win) is False
+
+        # DUT Summary context action + tooltips on every new control
+        assert ui.actionExcludeDut_DS.text() == "Exclude selected DUT(s)"
+        for widget in (
+            ui.resultAll_rb,
+            ui.resultPass_rb,
+            ui.resultFail_rb,
+            ui.excludeAborted_cb,
+            ui.excludedReset_btn,
+        ):
+            assert widget.toolTip()
+        win.deleteLater()
+
+    def test_chart_menu_carries_exclude_action_and_signal_wiring(self, qapp):
+        del qapp
+        from deps.ChartWidgets import HistoChart, TrendChart, WaferMap
+
+        for chart_cls in (TrendChart, HistoChart, WaferMap):
+            chart = chart_cls()
+            actions = {act.text(): act for act in chart.menu.actions()}
+            assert "Exclude Selected DUT(s)" in actions
+            assert chart.excludeDutSignal is None
+            fake = _FakeSignal()
+            chart.setExcludeDutSignal(fake)
+            assert chart.excludeDutSignal is fake
+            # no selections picked -> the handler must not emit anything
+            chart.onExcludeDuts()
+            assert fake.emitted == []
+            chart.deleteLater()
+            del actions
+
+
+class _FakeSignal:
+    """Minimal stand-in for a PyQt signal, recording every emission."""
+
+    def __init__(self):
+        self.emitted = []
+
+    def emit(self, value):
+        self.emitted.append(value)

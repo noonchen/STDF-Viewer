@@ -16,6 +16,10 @@ mode in the "DUT Selection" tab:
 - **Keep All (R&R)** (#207): ignores single-file `Supersede=1` flags and
   restores each run's true Pass/Failed/Unknown status from its raw
   `PRR.PART_FLG` byte so repeated measurements stay visible for R&R / GRR.
+- **Result filter & manual exclusion** (#210): `compute_result_exclusions`
+  builds the `{fid: {dutIndex}}` set for the Pass Only / Fail Only /
+  Exclude Aborted filters, composing with the supersede modes and with the
+  manually excluded DUT set kept by `DataInterface`.
 """
 
 from __future__ import annotations
@@ -47,6 +51,14 @@ class SupersedeMode(StrEnum):
     KEEP_ALL = "keep_all"
 
 
+class ResultMode(StrEnum):
+    """DUT result filter selected in the DUT Selection tab (issue #210)."""
+
+    ALL = "all"
+    PASS_ONLY = "pass_only"
+    FAIL_ONLY = "fail_only"
+
+
 @dataclass(frozen=True, slots=True)
 class DutRecord:
     """Compact per-DUT metadata parsed from `FETCH_SELECT_DUT_SUMMARY`."""
@@ -65,6 +77,7 @@ class DutRecord:
     status: str  # "Pass" | "Failed" | "Unknown" | "Superseded"
     stdf_superseded: bool
     raw_status: str = "Unknown"  # "Pass" | "Failed" | "Unknown" (decoded from PRR.PART_FLG)
+    aborted: bool = False  # PRR.PART_FLG bit 2: abnormal end of testing
 
 
 def normalize_stdf_timestamp(value: str | None) -> str:
@@ -211,18 +224,22 @@ def resolve_superseded_flag_text(value: Any) -> Any:
     return f"{status} - 0x{match.group(1)}"
 
 
-def _parse_status(value: Any) -> tuple[str, bool, str]:
+def _parse_status(value: Any) -> tuple[str, bool, str, bool]:
+    """Return `(status, stdf_superseded, raw_status, aborted)` for a DUT flag text."""
     if not isinstance(value, str) or not value:
-        return "Unknown", False, "Unknown"
+        return "Unknown", False, "Unknown", False
+    match = _HEX_FLAG_RE.search(value)
+    flag = int(match.group(1), 16) if match else None
+    # PRR.PART_FLG bit 2: abnormal end of testing (issue #210 Exclude Aborted)
+    aborted = bool(flag & 0x04) if flag is not None else False
     if value.startswith("Superseded"):
-        match = _HEX_FLAG_RE.search(value)
-        raw_status = _status_from_part_flg(int(match.group(1), 16)) if match else "Unknown"
-        return "Superseded", True, raw_status
+        raw_status = _status_from_part_flg(flag) if flag is not None else "Unknown"
+        return "Superseded", True, raw_status, aborted
     if value.startswith("Pass"):
-        return "Pass", False, "Pass"
+        return "Pass", False, "Pass", aborted
     if value.startswith("Fail"):
-        return "Failed", False, "Failed"
-    return "Unknown", False, "Unknown"
+        return "Failed", False, "Failed", aborted
+    return "Unknown", False, "Unknown", aborted
 
 
 def parse_dut_record(
@@ -240,7 +257,7 @@ def parse_dut_record(
     raw_wafer_id = info[8] if len(info) > 8 else None
     wafer_id = str(raw_wafer_id) if raw_wafer_id else None
     x, y = _parse_xy(info[9] if len(info) > 9 else None)
-    status, stdf_superseded, raw_status = _parse_status(info[10] if len(info) > 10 else None)
+    status, stdf_superseded, raw_status, aborted = _parse_status(info[10] if len(info) > 10 else None)
     return DutRecord(
         fid=int(fid),
         dut_index=int(dut_index),
@@ -256,6 +273,7 @@ def parse_dut_record(
         status=status,
         stdf_superseded=stdf_superseded,
         raw_status=raw_status,
+        aborted=aborted,
     )
 
 
@@ -357,6 +375,41 @@ def compute_latest_only_exclusions(
     return excluded
 
 
+def compute_result_exclusions(
+    records_by_fid: Mapping[int, Sequence[DutRecord]],
+    selected_fids: Iterable[int],
+    mode: ResultMode = ResultMode.ALL,
+    exclude_aborted: bool = False,
+    include_superseded: bool = False,
+) -> dict[int, set[int]]:
+    """Return `{fid: {excluded_dut_index}}` for the result filter (issue #210).
+
+    - `mode = PASS_ONLY` keeps only DUTs whose effective status is "Pass";
+      `FAIL_ONLY` keeps only "Failed". "Unknown" (invalid / missing pass-fail
+      flag) runs are dropped by both, "All" keeps everything.
+    - `exclude_aborted` additionally drops incomplete runs: DUTs whose
+      `PRR.PART_FLG` bit 2 (abnormal end of testing) is set, and DUTs with an
+      "Unknown" status.
+    - With `include_superseded` (Keep All R&R mode) statuses are decoded from
+      the raw `PART_FLG` byte, so previously superseded runs classify by their
+      true result; otherwise a superseded record is simply excluded.
+    """
+    if mode == ResultMode.ALL and not exclude_aborted:
+        return {}
+    excluded: dict[int, set[int]] = {}
+    for fid in set(selected_fids):
+        for rec in records_by_fid.get(fid, ()):
+            status = _effective_status(rec, include_superseded)
+            if exclude_aborted and (rec.aborted or status == "Unknown"):
+                excluded.setdefault(fid, set()).add(rec.dut_index)
+                continue
+            if mode == ResultMode.PASS_ONLY and status != "Pass":
+                excluded.setdefault(fid, set()).add(rec.dut_index)
+            elif mode == ResultMode.FAIL_ONLY and status != "Failed":
+                excluded.setdefault(fid, set()).add(rec.dut_index)
+    return excluded
+
+
 def _is_superseded(
     rec: DutRecord,
     dut_exclusion: Mapping[int, set[int]],
@@ -376,18 +429,36 @@ def compute_dut_counts(
     num_files: int,
     dut_exclusion: Mapping[int, set[int]],
     include_superseded: bool = False,
+    result_dropped: Mapping[int, set[int]] | None = None,
+    manual_dropped: Mapping[int, set[int]] | None = None,
 ) -> dict[str, list[int]]:
-    """Recompute `getDUTCountDict()` with `dut_exclusion` / `include_superseded` applied."""
+    """Recompute `getDUTCountDict()` with `dut_exclusion` / `include_superseded` applied.
+
+    Issue #210 buckets beyond the supersede policy:
+    - `result_dropped` (Pass/Fail/Aborted filter subset) and `manual_dropped`
+      (manually excluded DUTs) surface in their own "Excluded" bucket instead
+      of being mislabeled as "Superseded".
+    - `Total` keeps counting every DUT record, so all buckets still sum to it.
+    """
+    res_dropped = result_dropped or {}
+    man_dropped = manual_dropped or {}
     total = [0] * num_files
     passed = [0] * num_files
     failed = [0] * num_files
     unknown = [0] * num_files
     superseded = [0] * num_files
+    excluded = [0] * num_files
 
     for fid in range(num_files):
         for rec in records_by_fid.get(fid, ()):
             total[fid] += 1
-            if _is_superseded(rec, dut_exclusion, include_superseded):
+            if (
+                rec.dut_index in res_dropped.get(fid, ())
+                or rec.dut_index in man_dropped.get(fid, ())
+            ):
+                # hidden by the issue #210 filters, not by the supersede policy
+                excluded[fid] += 1
+            elif _is_superseded(rec, dut_exclusion, include_superseded):
                 superseded[fid] += 1
             else:
                 status = _effective_status(rec, include_superseded)
@@ -404,6 +475,7 @@ def compute_dut_counts(
         "Failed": failed,
         "Unknown": unknown,
         "Superseded": superseded,
+        "Excluded": excluded,
     }
 
 
@@ -415,12 +487,22 @@ def compute_dut_counts_on_conditions(
     fid: int,
     dut_exclusion: Mapping[int, set[int]],
     include_superseded: bool = False,
+    result_dropped: Mapping[int, set[int]] | None = None,
+    manual_dropped: Mapping[int, set[int]] | None = None,
 ) -> list[int]:
-    """Recompute `[Pass, Failed, Unknown, Superseded]` matching `getDUTCountOnConditions`."""
+    """Recompute `[Pass, Failed, Unknown, Superseded, Excluded]` matching `getDUTCountOnConditions`.
+
+    The issue #210 `Excluded` bucket holds DUTs hidden by the result filter
+    (`result_dropped`) or by a manual exclusion (`manual_dropped`) so they are
+    not mislabeled as "Superseded"; all buckets still sum to the total.
+    """
+    res_dropped = result_dropped or {}
+    man_dropped = manual_dropped or {}
     passed = 0
     failed = 0
     unknown = 0
     superseded = 0
+    excluded = 0
 
     fids = [fid] if fid != -1 else list(records_by_fid.keys())
     for cur_fid in fids:
@@ -431,7 +513,13 @@ def compute_dut_counts_on_conditions(
                 continue
             if wafer_index not in (-1, rec.wafer_index):
                 continue
-            if _is_superseded(rec, dut_exclusion, include_superseded):
+            if (
+                rec.dut_index in res_dropped.get(cur_fid, ())
+                or rec.dut_index in man_dropped.get(cur_fid, ())
+            ):
+                # hidden by the issue #210 filters, not by the supersede policy
+                excluded += 1
+            elif _is_superseded(rec, dut_exclusion, include_superseded):
                 superseded += 1
             else:
                 status = _effective_status(rec, include_superseded)
@@ -442,7 +530,7 @@ def compute_dut_counts_on_conditions(
                 else:
                     unknown += 1
 
-    return [passed, failed, unknown, superseded]
+    return [passed, failed, unknown, superseded, excluded]
 
 
 def compute_bin_stats(

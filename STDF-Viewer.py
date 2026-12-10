@@ -32,7 +32,7 @@ from itertools import product
 from deps.SharedSrc import *
 from deps.ui.transSrc import transDict
 from deps.DataInterface import DataInterface
-from deps.dut_supersede import SupersedeMode
+from deps.dut_supersede import ResultMode, SupersedeMode
 from deps.customizedQtClass import *
 from deps.ChartWidgets import *
 from deps.StdLoader import StdfLoader
@@ -103,6 +103,8 @@ class signals4MainUI(QtCore.QObject):
     showDutDataSignal_TrendHisto = Signal(list)     # trend & histo
     showDutDataSignal_Bin = Signal(list)            # bin chart
     showDutDataSignal_Wafer = Signal(list)          # wafer
+    excludeDutDataSignal_TrendHisto = Signal(list)  # manual exclusion, trend & histo
+    excludeDutDataSignal_Wafer = Signal(list)       # manual exclusion, wafer
     metadataSignal = Signal(object)                 # File Info read before the database
 
 
@@ -244,6 +246,8 @@ class MyWindow(QtWidgets.QMainWindow):
         self.signals.showDutDataSignal_TrendHisto.connect(self.onReadDutData_TrendHisto)
         self.signals.showDutDataSignal_Bin.connect(self.onReadDutData_Bin)
         self.signals.showDutDataSignal_Wafer.connect(self.onReadDutData_Wafer)
+        self.signals.excludeDutDataSignal_TrendHisto.connect(self.onExcludeDuts_TrendHisto)
+        self.signals.excludeDutDataSignal_Wafer.connect(self.onExcludeDuts_Wafer)
         # init loader
         self.loader = StdfLoader(self.signals, self)
         self.loader.signals.closeSignal.connect(self.onLoaderFinished)
@@ -272,6 +276,7 @@ class MyWindow(QtWidgets.QMainWindow):
         self.ui.actionSettings.triggered.connect(self.onSettings)
         self.ui.actionAbout.triggered.connect(self.onAbout)
         self.ui.actionReadDutData_DS.triggered.connect(self.onReadDutData_DS)
+        self.ui.actionExcludeDut_DS.triggered.connect(self.onExcludeDut_DS)
         self.ui.actionReadDutData_TS.triggered.connect(self.onReadDutData_TS)
         self.ui.actionFetchDuts.triggered.connect(lambda: self.onFetchAllRows(self.ui.dutInfoTable))
         self.ui.actionFetchDatalog.triggered.connect(lambda: self.onFetchAllRows(self.ui.datalogTable))
@@ -657,21 +662,87 @@ class MyWindow(QtWidgets.QMainWindow):
         )
         
     
-    def onReadDutData_DS(self):
-        # context menu callback for DUT summary
+    def _selectedDutSummaryPairs(self) -> list:
+        """`(fid, dutIndex)` of the selected DUT Summary rows, proxy → source resolved."""
+        # the DUT summary uses a proxy model, the selectedRows must be
+        # converted back to source model rows first
         selectedRows = self.ui.dutInfoTable.selectionModel().selectedRows()
+        selectedDutIndex = []
         if selectedRows:
-            # since we used proxy model in DUT summary, the selectedRows is from proxy model
-            # it should be converted back to source model rows first
-            getSourceRow = lambda pIndex: self.proxyModel_tmodel_dut.mapToSource(pIndex).row()
-            selectedDutIndex = []
             for r in selectedRows:
-                srcRow = getSourceRow(r)
+                srcRow = self.proxyModel_tmodel_dut.mapToSource(r).row()
                 dutIndex = self.tmodel_dut.data( self.tmodel_dut.index(srcRow, 0), Qt.ItemDataRole.DisplayRole )
                 fid = self.tmodel_dut.data( self.tmodel_dut.index(srcRow, 1), Qt.ItemDataRole.DisplayRole )
                 selectedDutIndex.append( (fid, dutIndex) )
-            
+        return selectedDutIndex
+
+
+    def onReadDutData_DS(self):
+        # context menu callback for DUT summary
+        selectedDutIndex = self._selectedDutSummaryPairs()
+        if selectedDutIndex:
             self.showDutDataTable(selectedDutIndex)
+
+
+    def onExcludeDut_DS(self):
+        """Context menu callback for DUT summary — manual DUT exclusion (issue #210)."""
+        selectedDutIndex = [
+            (int(fid), int(dutIndex)) for fid, dutIndex in self._selectedDutSummaryPairs()
+        ]
+        if selectedDutIndex:
+            self.addManualDutExclusions(selectedDutIndex)
+
+
+    def addManualDutExclusions(self, pairs: list):
+        """Manually exclude `(fid, dutIndex)` pairs from every view (issue #210)."""
+        if self.data_interface is None or not pairs:
+            return
+        added = self.data_interface.addManualDutExclusions(pairs)
+        if added:
+            self.signals.statusSignal.emit(
+                self.tr("Excluded %d DUT(s) from every view — Reset in the DUT Selection tab") % added,
+                False, False, False,
+            )
+            # the tracker compares the manual-exclusion stamp, so onSelect
+            # refreshes File Info, the stat table and the current tab
+            self.onSelect()
+
+
+    @Slot(list)
+    def onExcludeDuts_TrendHisto(self, selectedDutIndex: list):
+        '''
+        context menu callback for Trend & Histogram charts (issue #210)
+
+        selectedDutIndex: a list of (fid, dutIndex) picked in Data Pick Mode
+        '''
+        if selectedDutIndex:
+            self.addManualDutExclusions(selectedDutIndex)
+
+
+    @Slot(list)
+    def onExcludeDuts_Wafer(self, selectedDie: list):
+        '''
+        context menu callback for Wafer Map charts (issue #210)
+
+        selectedDie: a list of (waferInd, fid, (x, y))
+        '''
+        if selectedDie:
+            selectedDutIndex = self.data_interface.DatabaseFetcher.getDUTIndexFromXY(selectedDie)
+            if selectedDutIndex:
+                self.addManualDutExclusions(selectedDutIndex)
+
+
+    def onResetExcludedDuts(self):
+        """Reset button on the DUT Selection tab — restore every manually excluded DUT."""
+        if self.data_interface is None:
+            return
+        removed = self.data_interface.clearManualDutExclusions()
+        if removed:
+            self.signals.statusSignal.emit(
+                self.tr("Manual DUT exclusion cleared — %d DUT(s) restored") % removed,
+                False, False, False,
+            )
+        self.onSelect()
 
 
     def onReadDutData_TS(self):
@@ -840,6 +911,7 @@ class MyWindow(QtWidgets.QMainWindow):
         self.ui.dutInfoTable.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)     # select row only
         self.ui.dutInfoTable.setItemDelegate(StyleDelegateForTable_List(self.ui.dutInfoTable))
         self.ui.dutInfoTable.addAction(self.ui.actionReadDutData_DS)   # add context menu for reading dut data
+        self.ui.dutInfoTable.addAction(self.ui.actionExcludeDut_DS)    # add context menu for manual DUT exclusion
         self.ui.dutInfoTable.addAction(self.ui.actionFetchDuts)
         # file header table
         self.tmodel_info = QtGui.QStandardItemModel()
@@ -870,10 +942,17 @@ class MyWindow(QtWidgets.QMainWindow):
             self.ui.supersedeLatest_rb,
             self.ui.supersedeKeepAll_rb,
             self.ui.matchWaferXY_cb,
+            self.ui.resultAll_rb,
+            self.ui.resultPass_rb,
+            self.ui.resultFail_rb,
+            self.ui.excludeAborted_cb,
         ):
             if id(dut_ctrl) not in self._connectedCbs:
                 dut_ctrl.clicked.connect(self.onSelect)
                 self._connectedCbs.add(id(dut_ctrl))
+        if id(self.ui.excludedReset_btn) not in self._connectedCbs:
+            self.ui.excludedReset_btn.clicked.connect(self.onResetExcludedDuts)
+            self._connectedCbs.add(id(self.ui.excludedReset_btn))
         # iterate the dicts directly to avoid an extra list holding every checkbox
         for cb_dict in (self.site_cb_dict, self.head_cb_dict, self.file_cb_dict):
             for cb in cb_dict.values():
@@ -962,8 +1041,9 @@ class MyWindow(QtWidgets.QMainWindow):
             self.site_cb_dict[siteNum] = cb
         
         # set max height in order to resize site/head/dut selection tab control
-        # +2: row 0 holds All/checkAll/cancelAll and sites start at row 1 (min 2 rows for DUT Selection)
-        nrow_sites = max(2, max(self.site_cb_dict, default=-1) // self.CHECKBOX_PER_ROW + 2)
+        # +2: row 0 holds All/checkAll/cancelAll and sites start at row 1
+        # (min 3 rows for DUT Selection: supersede row, XY/badge row, result row)
+        nrow_sites = max(3, max(self.site_cb_dict, default=-1) // self.CHECKBOX_PER_ROW + 2)
         selectionHeight = 50 + (self.ui.gridLayout_site_select.cellRect(0, 0).height() + 7) * nrow_sites
         self.ui.site_head_selection.setMaximumHeight(selectionHeight)
     
@@ -1073,17 +1153,90 @@ class MyWindow(QtWidgets.QMainWindow):
     def isMatchWaferXY(self) -> bool:
         return self.ui.matchWaferXY_cb.isEnabled() and self.ui.matchWaferXY_cb.isChecked()
 
+    def getResultMode(self) -> ResultMode:
+        """Pass/Fail result filter selected in the DUT Selection tab (issue #210)."""
+        if self.ui.resultPass_rb.isChecked():
+            return ResultMode.PASS_ONLY
+        if self.ui.resultFail_rb.isChecked():
+            return ResultMode.FAIL_ONLY
+        return ResultMode.ALL
+
+    def isExcludeAborted(self) -> bool:
+        """Whether the Exclude Aborted checkbox (issue #210) is checked."""
+        return self.ui.excludeAborted_cb.isChecked()
+
+    def _hasResultFilter(self) -> bool:
+        """Whether any Pass/Fail/Aborted filter is active in the DUT Selection tab."""
+        return self.getResultMode() != ResultMode.ALL or self.isExcludeAborted()
+
     def _syncDutSelectionWidgets(self):
         has_wafer = self.data_interface is None or self.data_interface.containsWafer
         self.ui.matchWaferXY_cb.setEnabled(self.isLatestOnly() and has_wafer)
+        self._updateExcludedDutsBadge()
+
+    def _updateExcludedDutsBadge(self):
+        """Show the `Excluded: N` badge + Reset only when manual exclusions exist."""
+        di = self.data_interface
+        manual = di.getManualDutExclusions() if di is not None else {}
+        count = sum(len(duts) for duts in manual.values())
+        hasExclusion = count > 0
+        self.ui.excludedDuts_lbl.setVisible(hasExclusion)
+        self.ui.excludedReset_btn.setVisible(hasExclusion)
+        if hasExclusion:
+            self.ui.excludedDuts_lbl.setText(self.tr("Excluded: %d") % count)
+            self.ui.excludedDuts_lbl.setToolTip(self._buildExcludedDutsTooltip())
+
+    def _buildExcludedDutsTooltip(self, limit: int = 30) -> str:
+        """List the manually excluded DUTs (capped) for the badge tooltip."""
+        details = self.data_interface.getManualDutExclusionDetails()
+        lines = [self.tr("File %d: %s") % (fid, label) for fid, _dut, label in details[:limit]]
+        remaining = len(details) - len(lines)
+        if remaining > 0:
+            lines.append(self.tr("… and %d more") % remaining)
+        lines.append(self.tr("These DUTs are hidden in every view. Click Reset to restore them."))
+        return "\n".join(lines)
 
     def _activeDutExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
-        if self.data_interface is None or not self.isLatestOnly():
+        """Combined manual + supersede + result-filter exclusion set for the views."""
+        if self.data_interface is None:
+            return None
+        mode = self.getSupersedeMode()
+        resultMode = self.getResultMode()
+        excludeAborted = self.isExcludeAborted()
+        if (
+            mode != SupersedeMode.LATEST_ONLY
+            and not self._hasResultFilter()
+            and not self.data_interface.hasManualDutExclusions()
+        ):
             return None
         fids = self.getCheckedFiles() if selectFiles is None else selectFiles
-        return self.data_interface.getLatestOnlyExclusions(
-            fids, match_wafer_xy=self.isMatchWaferXY()
+        return self.data_interface.getActiveDutExclusions(
+            fids,
+            supersede_mode=mode,
+            match_wafer_xy=self.isMatchWaferXY(),
+            result_mode=resultMode,
+            exclude_aborted=excludeAborted,
         )
+
+    def _activeResultExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
+        """Result-filter subset only, for the counters that bucket exclusions."""
+        if self.data_interface is None or not self._hasResultFilter():
+            return None
+        fids = self.getCheckedFiles() if selectFiles is None else selectFiles
+        return self.data_interface.getResultExclusions(
+            fids,
+            include_superseded=self.isKeepAllRuns(),
+            result_mode=self.getResultMode(),
+            exclude_aborted=self.isExcludeAborted(),
+        )
+
+    def _activeManualExclusion(self, selectFiles: list[int] | None = None) -> dict | None:
+        """Manual exclusion subset only, for the counters that bucket exclusions."""
+        if self.data_interface is None or not self.data_interface.hasManualDutExclusions():
+            return None
+        fids = self.getCheckedFiles() if selectFiles is None else selectFiles
+        manual = self.data_interface.getManualDutExclusions(fids)
+        return manual or None
 
     def _readWaferIndexMap(self) -> dict[tuple[int, int], int]:
         mapping: dict[tuple[int, int], int] = {}
@@ -1100,12 +1253,17 @@ class MyWindow(QtWidgets.QMainWindow):
             self.fileMetaData = self.data_interface.getFileMetaData()
             selFiles = self.getCheckedFiles()
             excl = self._activeDutExclusion(selFiles)
+            resExcl = self._activeResultExclusion(selFiles)
+            manExcl = self._activeManualExclusion(selFiles)
             keepAll = self.isKeepAllRuns()
             rows = (
                 self.fileMetaData
                 if excl is None and not keepAll
                 else self.data_interface.getFileMetaData(
-                    dut_exclusion=excl, include_superseded=keepAll
+                    dut_exclusion=excl,
+                    include_superseded=keepAll,
+                    result_dropped=resExcl,
+                    manual_dropped=manExcl,
                 )
             )
             self.applyFileInfoRows(rows, selectFiles=selFiles)
@@ -1123,7 +1281,7 @@ class MyWindow(QtWidgets.QMainWindow):
         loadText = self.tr("Loading...")
         loading = (loadText,)
         counters = {key: loading for key in
-                    ("Total", "Pass", "Failed", "Superseded", "Unknown")}
+                    ("Total", "Pass", "Failed", "Superseded", "Unknown", "Excluded")}
         rows = buildFileMetaData(
             [joinFileGroup(g["names"]) for g in groups],
             [g["path"] for g in groups],
@@ -1316,15 +1474,26 @@ class MyWindow(QtWidgets.QMainWindow):
             supersedeMode = self.getSupersedeMode()
             matchWaferXY = self.isMatchWaferXY()
             keepAll = supersedeMode == SupersedeMode.KEEP_ALL
+            # (result filter, abort filter, manual-exclusion stamp) — any of
+            # them changing must refresh the views (issue #210)
+            dutFilterKey = (
+                self.getResultMode(),
+                self.isExcludeAborted(),
+                self.data_interface.manualExclusionStamp,
+            )
 
             tabChanged = currentTab != self.preTab
-            (preHeads, preSites, preTests, preFiles, preMode, preMatchXY) = (
+            (preHeads, preSites, preTests, preFiles, preMode, preMatchXY, preDutFilter) = (
                 self.selectionTracker.setdefault(
-                    currentTab, (None, None, None, None, None, None)
+                    currentTab, (None, None, None, None, None, None, None)
                 )
             )
             filesChanged = preFiles != selFiles
-            dutModeChanged = preMode != supersedeMode or preMatchXY != matchWaferXY
+            dutModeChanged = (
+                preMode != supersedeMode
+                or preMatchXY != matchWaferXY
+                or preDutFilter != dutFilterKey
+            )
             # the wafer list only exists on the wafer tab and is the only
             # content that depends on the file selection, rebuild it before
             # reading the wafer selection
@@ -1333,11 +1502,16 @@ class MyWindow(QtWidgets.QMainWindow):
             if filesChanged or dutModeChanged:
                 sortedFiles = sorted(selFiles)
                 excl = self._activeDutExclusion(sortedFiles)
+                resExcl = self._activeResultExclusion(sortedFiles)
+                manExcl = self._activeManualExclusion(sortedFiles)
                 infoRows = (
                     self.fileMetaData
                     if excl is None and not keepAll
                     else self.data_interface.getFileMetaData(
-                        dut_exclusion=excl, include_superseded=keepAll
+                        dut_exclusion=excl,
+                        include_superseded=keepAll,
+                        result_dropped=resExcl,
+                        manual_dropped=manExcl,
                     )
                 )
                 self.applyFileInfoRows(infoRows, selectFiles=sortedFiles)
@@ -1372,7 +1546,7 @@ class MyWindow(QtWidgets.QMainWindow):
             self.preTab = currentTab
             # always update pre selection at last
             self.selectionTracker[currentTab] = (
-                selHeads, selSites, selTests, selFiles, supersedeMode, matchWaferXY
+                selHeads, selSites, selTests, selFiles, supersedeMode, matchWaferXY, dutFilterKey
             )
     
     
@@ -1516,6 +1690,8 @@ class MyWindow(QtWidgets.QMainWindow):
         selTests = self.getSelectedTests()
         selFiles = self.getCheckedFiles()
         excl = self._activeDutExclusion(selFiles)
+        resExcl = self._activeResultExclusion(selFiles)
+        manExcl = self._activeManualExclusion(selFiles)
         keepAll = self.isKeepAllRuns()
         horizontalHeader = self.ui.dataTable.horizontalHeader()
         verticalHeader = self.ui.dataTable.verticalHeader()
@@ -1555,17 +1731,21 @@ class MyWindow(QtWidgets.QMainWindow):
         
         else:
             if tabType == tab.Bin:
-                d = self.data_interface.getBinStatistics(self.getCheckedHeads(), 
+                d = self.data_interface.getBinStatistics(self.getCheckedHeads(),
                                                          self.getCheckedSites(),
                                                          selFiles,
                                                          dut_exclusion=excl,
-                                                         include_superseded=keepAll)
+                                                         include_superseded=keepAll,
+                                                         result_dropped=resExcl,
+                                                         manual_dropped=manExcl)
             else:
                 # wafer tab
-                d = self.data_interface.getWaferStatistics(selTests, 
+                d = self.data_interface.getWaferStatistics(selTests,
                                                            self.getCheckedSites(),
                                                            dut_exclusion=excl,
-                                                           include_superseded=keepAll)
+                                                           include_superseded=keepAll,
+                                                           result_dropped=resExcl,
+                                                           manual_dropped=manExcl)
             self.bwmodel.setContent(d["Rows"])
             self.bwmodel.setColumnCount(d["maxLen"])
             self.bwmodel.setHHeader([])
@@ -1614,8 +1794,9 @@ class MyWindow(QtWidgets.QMainWindow):
             tchart.setData(tdata)
             if tchart.validData:
                 tchart.setShowDutSignal(self.signals.showDutDataSignal_TrendHisto)
+                tchart.setExcludeDutSignal(self.signals.excludeDutDataSignal_TrendHisto)
                 return tchart
-        
+
         elif tabType == tab.Histo:
             tdata = self.data_interface.getTrendChartData(
                 testTuple, head, selectSites, selectFiles,
@@ -1626,8 +1807,9 @@ class MyWindow(QtWidgets.QMainWindow):
             hchart.setData(tdata)
             if hchart.validData:
                 hchart.setShowDutSignal(self.signals.showDutDataSignal_TrendHisto)
+                hchart.setExcludeDutSignal(self.signals.excludeDutDataSignal_TrendHisto)
                 return hchart
-        
+
         elif tabType == tab.Wafer:
             wdata = self.data_interface.getWaferMapData(
                 testTuple, selectSites, selectFiles,
@@ -1637,6 +1819,7 @@ class MyWindow(QtWidgets.QMainWindow):
             wchart.setWaferData(wdata)
             if wchart.validData:
                 wchart.setShowDutSignal(self.signals.showDutDataSignal_Wafer)
+                wchart.setExcludeDutSignal(self.signals.excludeDutDataSignal_Wafer)
                 return wchart
         
         elif tabType == tab.Bin:
@@ -1677,8 +1860,8 @@ class MyWindow(QtWidgets.QMainWindow):
         Return data for `DutSummary` content
         '''
         return self.data_interface.getDutSummaryReportContent(testTuples, heads, sites, fids)
-    
-    
+
+
     def getDatalogForReport(self, fids: list[int]):
         # this table uses sql query model
         model = self.tmodel_datalog

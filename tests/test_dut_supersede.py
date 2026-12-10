@@ -10,6 +10,7 @@ Pure Python tests covering:
 import numpy as np
 
 from deps.dut_supersede import (
+    ResultMode,
     SupersedeMode,
     build_dut_records,
     compute_bin_stats,
@@ -17,6 +18,7 @@ from deps.dut_supersede import (
     compute_dut_counts_on_conditions,
     compute_latest_fid_ranks,
     compute_latest_only_exclusions,
+    compute_result_exclusions,
     compute_stacked_wafer,
     compute_wafer_coords,
     file_dates_from_rows,
@@ -336,16 +338,17 @@ class TestAggregations:
             "Failed": [0, 1],
             "Unknown": [1, 0],
             "Superseded": [1, 0],
+            "Excluded": [0, 0],
         }
 
     def test_compute_dut_counts_on_conditions(self):
         records, excl = self._sample_records()
         # File 0, head 1, all sites: Pass=1, Failed=0, Unknown=1, Superseded=1
-        assert compute_dut_counts_on_conditions(records, 1, -1, -1, 0, excl) == [1, 0, 1, 1]
+        assert compute_dut_counts_on_conditions(records, 1, -1, -1, 0, excl) == [1, 0, 1, 1, 0]
         # File 0, site 0 only: Pass=0, Failed=0, Unknown=1, Superseded=1
-        assert compute_dut_counts_on_conditions(records, 1, 0, -1, 0, excl) == [0, 0, 1, 1]
+        assert compute_dut_counts_on_conditions(records, 1, 0, -1, 0, excl) == [0, 0, 1, 1, 0]
         # File 1, wafer 2: Pass=0, Failed=1, Unknown=0, Superseded=0
-        assert compute_dut_counts_on_conditions(records, -1, -1, 2, 1, excl) == [0, 1, 0, 0]
+        assert compute_dut_counts_on_conditions(records, -1, -1, 2, 1, excl) == [0, 1, 0, 0, 0]
 
     def test_compute_bin_stats(self):
         records, excl = self._sample_records()
@@ -489,10 +492,11 @@ class TestKeepAllAndWaferXY:
             "Failed": [1],
             "Unknown": [0],
             "Superseded": [0],
+            "Excluded": [0],
         }
         assert compute_dut_counts_on_conditions(
             records, 1, 0, -1, 0, {}, include_superseded=True
-        ) == [2, 1, 0, 0]
+        ) == [2, 1, 0, 0, 0]
         assert compute_bin_stats(
             records, 1, 1, -1, is_hbin=True, dut_exclusion={}, include_superseded=True
         ) == {1: [2], 2: [1]}
@@ -502,3 +506,138 @@ class TestKeepAllAndWaferXY:
         stacked = compute_stacked_wafer(records, [-1], [0], {}, include_superseded=True)
         assert set(stacked.keys()) == {1}  # 1 failed run at (0, 0)
         assert stacked[1]["x"].tolist() == [0]
+
+
+class TestResultFilter:
+    """Issue #210: Pass Only / Fail Only / Exclude Aborted + manual exclusion."""
+
+    def test_result_mode_values(self):
+        assert ResultMode.ALL == "all"
+        assert ResultMode.PASS_ONLY == "pass_only"
+        assert ResultMode.FAIL_ONLY == "fail_only"
+
+    def test_parse_dut_record_decodes_aborted_bit(self):
+        # PRR.PART_FLG bit 2 (0x04): abnormal end of testing
+        assert parse_dut_record(0, 1, make_full_row(dut_flag="Pass - 0x00")).aborted is False
+        assert parse_dut_record(0, 1, make_full_row(dut_flag="Failed - 0x08")).aborted is False
+        assert parse_dut_record(0, 1, make_full_row(dut_flag="Pass - 0x04")).aborted is True
+        assert parse_dut_record(0, 1, make_full_row(dut_flag="Failed - 0x0C")).aborted is True
+        # aborted + failed bits on a superseded row keep the decoded raw status
+        rec = parse_dut_record(0, 1, make_full_row(dut_flag="Superseded - 0x0C"))
+        assert rec.status == "Superseded"
+        assert rec.raw_status == "Failed"
+        assert rec.aborted is True
+        # NULL flag renders "Unknown - 0x00": no abort bit, Unknown status
+        rec = parse_dut_record(0, 1, make_full_row(dut_flag="Unknown - 0x00"))
+        assert rec.status == "Unknown"
+        assert rec.aborted is False
+
+    def _result_records(self):
+        full = {
+            0: {
+                1: make_full_row(0, "P-PASS", hbin=1, sbin=1, dut_flag="Pass - 0x00"),
+                2: make_full_row(0, "P-FAIL", hbin=2, sbin=2, dut_flag="Failed - 0x08"),
+                3: make_full_row(0, "P-UNK", hbin=3, sbin=3, dut_flag="Unknown - 0x10"),
+                4: make_full_row(0, "P-ABRT", hbin=4, sbin=4, dut_flag="Failed - 0x04"),
+                5: make_full_row(0, None, hbin=5, sbin=5, dut_flag="Unknown - 0x00"),
+            }
+        }
+        return build_dut_records(full)
+
+    def test_result_filter_off_returns_empty(self):
+        records = self._result_records()
+        assert compute_result_exclusions(records, [0], ResultMode.ALL) == {}
+        assert compute_result_exclusions(records, [0], ResultMode.ALL, exclude_aborted=False) == {}
+
+    def test_pass_only_drops_fails_and_unknowns(self):
+        records = self._result_records()
+        excl = compute_result_exclusions(records, [0], ResultMode.PASS_ONLY)
+        assert excl == {0: {2, 3, 4, 5}}
+
+    def test_fail_only_drops_passes_and_unknowns(self):
+        records = self._result_records()
+        excl = compute_result_exclusions(records, [0], ResultMode.FAIL_ONLY)
+        assert excl == {0: {1, 3, 5}}
+
+    def test_exclude_aborted_alone_drops_aborted_and_unknown(self):
+        records = self._result_records()
+        # DUT 4 carries PART_FLG bit 2 (aborted), DUT 3 & 5 have no valid result
+        assert compute_result_exclusions(records, [0], ResultMode.ALL, exclude_aborted=True) == {
+            0: {3, 4, 5}
+        }
+
+    def test_exclude_aborted_composes_with_fail_only(self):
+        records = self._result_records()
+        excl = compute_result_exclusions(records, [0], ResultMode.FAIL_ONLY, exclude_aborted=True)
+        # failed DUT 2 kept, aborted failed DUT 4 dropped by the abort filter
+        assert excl == {0: {1, 3, 4, 5}}
+
+    def test_exclude_aborted_ignores_unselected_files(self):
+        records = self._result_records()
+        assert compute_result_exclusions(records, [], ResultMode.PASS_ONLY) == {}
+        assert compute_result_exclusions(records, [1], ResultMode.PASS_ONLY) == {}
+
+    def test_keep_all_classifies_superseded_runs_by_raw_status(self):
+        # R&R study: STDF-superseded fail run + active pass run
+        full = {
+            0: {
+                1: make_full_row(0, "SN1", dut_flag="Superseded - 0x08"),
+                2: make_full_row(0, "SN1", dut_flag="Pass - 0x00"),
+            }
+        }
+        records = build_dut_records(full)
+
+        # Without Keep All the superseded run is excluded in every non-ALL mode
+        assert compute_result_exclusions(records, [0], ResultMode.PASS_ONLY) == {0: {1}}
+        # FAIL_ONLY excludes both the superseded run and the active pass run
+        assert compute_result_exclusions(records, [0], ResultMode.FAIL_ONLY) == {0: {1, 2}}
+
+        # With Keep All the true raw statuses decide
+        assert compute_result_exclusions(
+            records, [0], ResultMode.PASS_ONLY, include_superseded=True
+        ) == {0: {1}}
+        assert compute_result_exclusions(
+            records, [0], ResultMode.FAIL_ONLY, include_superseded=True
+        ) == {0: {2}}
+
+    def test_compute_dut_counts_result_dropped_leaves_all_buckets(self):
+        records = self._result_records()
+        res = compute_result_exclusions(records, [0], ResultMode.PASS_ONLY)
+        counts = compute_dut_counts(records, 1, {}, result_dropped=res)
+        # Total keeps counting every record; the filter drops surface in "Excluded"
+        assert counts == {
+            "Total": [5],
+            "Pass": [1],
+            "Failed": [0],
+            "Unknown": [0],
+            "Superseded": [0],
+            "Excluded": [4],
+        }
+
+    def test_compute_dut_counts_result_dropped_with_supersede_exclusions(self):
+        records = self._result_records()
+        res = compute_result_exclusions(records, [0], ResultMode.PASS_ONLY)
+        # DUT 1 passes the result filter but is excluded by a Latest-Only style
+        # supersede map: it must land in the "Superseded" bucket, not vanish
+        counts = compute_dut_counts(records, 1, {0: {1}}, result_dropped=res)
+        assert counts == {
+            "Total": [5],
+            "Pass": [0],
+            "Failed": [0],
+            "Unknown": [0],
+            "Superseded": [1],
+            "Excluded": [4],
+        }
+
+    def test_compute_dut_counts_on_conditions_result_dropped(self):
+        records = self._result_records()
+        res = compute_result_exclusions(records, [0], ResultMode.FAIL_ONLY)
+        # FAIL_ONLY keeps the failed DUT 2 and the aborted failed DUT 4
+        assert compute_dut_counts_on_conditions(
+            records, 1, -1, -1, 0, {}, result_dropped=res
+        ) == [0, 2, 0, 0, 3]
+        # the aborted DUT 4 is dropped from the condition counters too
+        res_abort = compute_result_exclusions(records, [0], ResultMode.FAIL_ONLY, exclude_aborted=True)
+        assert compute_dut_counts_on_conditions(
+            records, 1, -1, -1, 0, {}, result_dropped=res_abort
+        ) == [0, 1, 0, 0, 4]

@@ -648,6 +648,9 @@ def buildFileMetaData(file_names: list, file_paths: list, file_sizes: list,
     metaDataList.append(["DUTs Failed: ", *[str(n) for n in dutCntDict["Failed"]] ])
     metaDataList.append(["DUTs Superseded: ", *[str(n) for n in dutCntDict["Superseded"]] ])
     metaDataList.append(["DUTs Unknown: ", *[str(n) for n in dutCntDict["Unknown"]] ])
+    # issue #210 — DUTs hidden by the result filter or the
+    # manual exclusion set (absent in the SQL baseline, which has no filter)
+    metaDataList.append(["DUTs Excluded: ", *[str(n) for n in dutCntDict.get("Excluded", [0] * len(dutCntDict["Total"]))] ])
     # MIR Record data
     for fn in mirFieldNames:
         value: tuple = info.pop(fn, ())
