@@ -789,6 +789,9 @@ class stdfExporter(QtWidgets.QDialog):
         super().__init__(parent)
         self.exportUI = Ui_exportUI()
         self.exportUI.setupUi(self)
+        # keep the whole dialog within the screen no matter how many files are
+        # loaded, so the Previous/Next buttons always stay reachable (issue #202)
+        self.applyScreenBounds()
         self.mainUI = parent
         self.translatorUI = QTranslator(self)
         self.translatorCode = QTranslator(self)
@@ -832,6 +835,27 @@ class stdfExporter(QtWidgets.QDialog):
         self.exportUI.Correlation_cb.setHidden(True)
         
                 
+    def applyScreenBounds(self):
+        '''
+        Cap the dialog to the available screen geometry, so it can never grow
+        taller/wider than the screen no matter how many files are loaded —
+        the File/Head/Site page scrolls inside itself instead (issue #202).
+        '''
+        screen = self.screen()
+        if screen is None:
+            screen = QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.setMaximumSize(max(avail.width() - 40, 400), max(avail.height() - 40, 300))
+
+
+    def showEvent(self, event):
+        # re-apply the screen bounds in case the dialog is shown on another
+        # screen than the one it was created on
+        self.applyScreenBounds()
+        super().showEvent(event)
+
+
     def showUI(self):
         # used to determine the source of close event
         self.closeEventByThread = False
@@ -840,6 +864,10 @@ class stdfExporter(QtWidgets.QDialog):
         self.exportUI.previousBtn.setDisabled(True)
         self.previousPageIndex = 0
         self.changeBtnStyle()
+        # fit the dialog to its content but never exceed the screen cap, so
+        # wide File/Head/Site grids show without scrollbars when they can,
+        # and scroll instead of clipping the buttons when they can't (issue #202)
+        self.resize(self.sizeHint().boundedTo(self.maximumSize()))
         self.exec_()
         
     
@@ -958,7 +986,11 @@ class stdfExporter(QtWidgets.QDialog):
             fileCB.setText(f"File {fid}")
             # all file checkbox is checked by default
             fileCB.setChecked(True)
-            self.exportUI.gridLayout_file.addWidget(fileCB, fid, 0)
+            # 8 checkboxes per row (like sites) to slow down the vertical
+            # growth of the file selection group (issue #202)
+            row = fid//8
+            col = fid%8
+            self.exportUI.gridLayout_file.addWidget(fileCB, row, col)
             self.file_cb_dict[fid] = fileCB
         
         for i, headNum in enumerate(heads):
