@@ -155,6 +155,7 @@ class DutSortFilter(FileFilterProxyModel):
     def __init__(self, parent=None):
         super().__init__(parent, fileIdColumn=DutTableColIndex.FileID)
         self.hsFilterString = QtCore.QRegularExpression(r".*")
+        self.excludedDuts: dict[int, set[int]] | None = None
         
     
     def lessThan(self, left: QModelIndex, right: QModelIndex) -> bool:
@@ -208,6 +209,15 @@ class DutSortFilter(FileFilterProxyModel):
         self.invalidateFilter()
 
     
+    def setExcludedDuts(self, excluded_duts: dict[int, set[int]] | None):
+        '''
+        Hide superseded `(fid, dutIndex)` rows when Latest Only is enabled;
+        ``None`` disables the exclusion filter.
+        '''
+        self.excludedDuts = excluded_duts
+        self.invalidateFilter()
+
+    
     def filterAcceptsRow(self, source_row: int, source_parent: QtCore.QModelIndex) -> bool:
         hsIndex = self.sourceModel().index(source_row, DutTableColIndex.HeadSite, source_parent)
         
@@ -215,6 +225,14 @@ class DutSortFilter(FileFilterProxyModel):
         
         if not hsMatched:
             return False
+
+        if self.excludedDuts:
+            fidIndex = self.sourceModel().index(source_row, DutTableColIndex.FileID, source_parent)
+            dutIndex = self.sourceModel().index(source_row, DutTableColIndex.DutIndex, source_parent)
+            fid = int(self.sourceModel().data(fidIndex, Qt.ItemDataRole.DisplayRole))
+            dut = int(self.sourceModel().data(dutIndex, Qt.ItemDataRole.DisplayRole))
+            if dut in self.excludedDuts.get(fid, ()):
+                return False
         
         return super().filterAcceptsRow(source_row, source_parent)
     
@@ -279,14 +297,35 @@ class NormalProxyModel(FlippedProxyModel):
         return self.sourceModel().headerData(section, orientation, role)
 
     
+from deps.dut_supersede import resolve_superseded_flag_text
+
+
 class ColorSqlQueryModel(QtSql.QSqlQueryModel):
     def __init__(self, parent) -> None:
         super().__init__(parent)
+        self.keepAllSuperseded: bool = False
+
+    def setKeepAllSuperseded(self, enabled: bool) -> None:
+        if self.keepAllSuperseded == enabled:
+            return
+        self.keepAllSuperseded = enabled
+        rows = self.rowCount()
+        cols = self.columnCount()
+        if rows > 0 and cols > 0:
+            self.dataChanged.emit(self.index(0, 0), self.index(rows - 1, cols - 1))
         
     def data(self, index: QtCore.QModelIndex, role: int):
         if role == QtCore.Qt.ItemDataRole.TextAlignmentRole:
             # change default aligment to center
             return QtCore.Qt.AlignmentFlag.AlignCenter
+
+        if (
+            self.keepAllSuperseded
+            and role == QtCore.Qt.ItemDataRole.DisplayRole
+            and index.column() == super().columnCount() - 1
+        ):
+            raw = super().data(index, role)
+            return resolve_superseded_flag_text(raw)
         
         if (role == QtCore.Qt.ItemDataRole.ForegroundRole or 
             role == QtCore.Qt.ItemDataRole.BackgroundColorRole or 
@@ -297,6 +336,8 @@ class ColorSqlQueryModel(QtSql.QSqlQueryModel):
             # right most element of current row
             dutFlagIndex = super().index(index.row(), super().columnCount()-1)
             dutFlag = super().data(dutFlagIndex, QtCore.Qt.ItemDataRole.DisplayRole)
+            if self.keepAllSuperseded:
+                dutFlag = resolve_superseded_flag_text(dutFlag)
             if isinstance(dutFlag, str):
                 if role == QtCore.Qt.ItemDataRole.ForegroundRole:
                     if dutFlag.startswith("Fail") or dutFlag.startswith("Supersede"):

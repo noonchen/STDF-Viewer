@@ -208,7 +208,7 @@ class MergePanel(QDialog):
         if paths and allGroupValid:
             # clear all data
             self.hide()
-            self.mainUI.callFileLoader(paths)
+            self.mainUI.callFileLoader(paths, is_merged=True)
             self.close()
         else:
             QMessageBox.information(None, self.tr("Empty group detected"), 

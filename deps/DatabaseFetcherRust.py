@@ -11,6 +11,7 @@
 
 import numpy as np
 import rust_stdf_helper
+from deps.dut_supersede import file_dates_from_rows
 from deps.SharedSrc import (WAFER_INFO_FIELDS,
                             formatFileGroupCompositeValues,
                             formatFileGroupValues, record_name_dict)
@@ -234,6 +235,14 @@ class DatabaseFetcherRust:
                 for fid, paths in enumerate(group_paths)
             )
         return info
+
+    def getFileDates(self) -> dict[int, tuple[int, str, str]]:
+        """Return ``{fid: (n_subfids, FINISH_T, START_T)}`` for Latest Only ranking."""
+        self.checkConnection()
+        return file_dates_from_rows(
+            self._fetcher.get_file_info_rows(),
+            {fid: len(paths) for fid, paths in enumerate(self.file_paths)},
+        )
 
     def getTestFailCnt(self) -> dict:
         """Return ``{(TEST_NUM, TEST_NAME): [FailCount per file]}``.
