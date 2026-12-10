@@ -185,6 +185,26 @@ class stdfSettings(QtWidgets.QDialog):
         # hide not implemented functions
         self.settingsUI.showBoxp_histo.setHidden(True)
         self.settingsUI.showBpOutlier_histo.setHidden(True)
+        # issue #212: custom Part-ID temperature regex row in
+        # the General page — created here (not in the generated UI file)
+        # and placed in the next free grid row (6) below the symbol group
+        self.settingsUI.label_partIdTempRegex = QtWidgets.QLabel(self.settingsUI.scrollAreaWidgetContents_3)
+        self.settingsUI.label_partIdTempRegex.setObjectName("label_partIdTempRegex")
+        self.settingsUI.label_partIdTempRegex.setText("Part-ID Temp. Regex")
+        self.settingsUI.gridLayout.addWidget(self.settingsUI.label_partIdTempRegex, 6, 0, 1, 1)
+        self.settingsUI.lineEdit_partIdTempRegex = QtWidgets.QLineEdit(self.settingsUI.scrollAreaWidgetContents_3)
+        self.settingsUI.lineEdit_partIdTempRegex.setObjectName("lineEdit_partIdTempRegex")
+        self.settingsUI.lineEdit_partIdTempRegex.setPlaceholderText(
+            "_T(?P<temp>[+-]?\\d+(?:\\.\\d+)?)\\s*(?P<unit>[CK])?"
+        )
+        self.settingsUI.lineEdit_partIdTempRegex.setToolTip(
+            "Custom Part-ID temperature tag pattern (empty = built-in grammar).\n"
+            "Must provide a 'temp' named group; an optional 'unit' group is\n"
+            "honored (K converts to °C). Applied live: temperatures,\n"
+            "the Temperature Selection checkboxes and every view re-resolve.\n"
+            "Example: SN0001_T25.5C is covered by the built-in grammar."
+        )
+        self.settingsUI.gridLayout.addWidget(self.settingsUI.lineEdit_partIdTempRegex, 6, 1, 1, 3)
                 
         
     def initWithParentParams(self):
@@ -220,6 +240,8 @@ class stdfSettings(QtWidgets.QDialog):
         self.settingsUI.lineEdit_cpk.setText(str(settings.gen.cpk_thrsh))
         self.settingsUI.sortTestListComboBox.setCurrentIndex(indexDic_sortby_reverse.get(settings.gen.sort_tlist, 0))
         self.settingsUI.testIDTypecomboBox.setCurrentIndex(indexDic_testIdfy_reverse.get(settings.gen.id_type, 0))
+        # issue #212: custom Part-ID temperature regex
+        self.settingsUI.lineEdit_partIdTempRegex.setText(settings.gen.part_id_temp_regex)
         # file symbol
         fsLayout = self.settingsUI.gridLayout_file_symbol
         for i in range(fsLayout.count()):
@@ -271,6 +293,8 @@ class stdfSettings(QtWidgets.QDialog):
         userSettings.gen.cpk_thrsh = float(self.settingsUI.lineEdit_cpk.text())
         userSettings.gen.sort_tlist = indexDic_sortby[self.settingsUI.sortTestListComboBox.currentIndex()]
         userSettings.gen.id_type = indexDic_testIdfy[self.settingsUI.testIDTypecomboBox.currentIndex()]
+        # issue #212: custom Part-ID temperature regex
+        userSettings.gen.part_id_temp_regex = self.settingsUI.lineEdit_partIdTempRegex.text().strip()
         # file symbol
         fsLayout = self.settingsUI.gridLayout_file_symbol
         for i in range(fsLayout.count()):
@@ -302,6 +326,7 @@ class stdfSettings(QtWidgets.QDialog):
             refreshList = False
             clearListBG = False
             retranslate = False
+            regexChanged = False
             if (origSettings.trend != userSettings.trend) and (currentTab == tab.Trend): 
                 refreshTab = True
             if (origSettings.histo != userSettings.histo) and (currentTab == tab.Histo): 
@@ -313,6 +338,12 @@ class stdfSettings(QtWidgets.QDialog):
                 retranslate = True
             if origSettings.gen.sort_tlist != userSettings.gen.sort_tlist:
                 refreshList = True
+            # issue #212: the custom Part-ID temperature regex
+            # applies LIVE — re-resolve every DUT's temperature, re-discover
+            # the groups, rebuild the Temperature Selection checkboxes and
+            # refresh every view (user ruling 9)
+            if origSettings.gen.part_id_temp_regex != userSettings.gen.part_id_temp_regex:
+                regexChanged = True
             if currentTab != tab.Bin:
                 refreshTable = True
                 # if cpk threshold changed, clear listView backgrounds
@@ -332,6 +363,7 @@ class stdfSettings(QtWidgets.QDialog):
             if refreshList: self.parent.refreshTestList()
             if clearListBG: self.parent.clearTestItemBG()
             if retranslate: self.parent.changeLanguage()
+            if regexChanged: self.parent.onPartIdTempRegexChanged()
         QtWidgets.QApplication.processEvents()
         self.close()
     

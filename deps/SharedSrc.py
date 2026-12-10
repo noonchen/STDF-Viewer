@@ -110,6 +110,7 @@ class GeneralConfig(BaseModel):
     id_type: str = Field("Number + Name", alias="Test Item Identifier")
     hide_inf: bool = Field(True, alias="Hide Infinite Value")
     vert_bar: bool = Field(False, alias="Vertical BarGraph")
+    part_id_temp_regex: str = Field("", alias="Part-ID Temp Regex")  # issue #212: custom Part-ID temperature tag pattern ("" = built-in grammar)
     file_symbols: dict[int, str] = Field(
         default_factory=lambda: {0: "o"},
         alias="File Symbols (Scatter Points)"
@@ -648,6 +649,9 @@ def buildFileMetaData(file_names: list, file_paths: list, file_sizes: list,
     metaDataList.append(["DUTs Failed: ", *[str(n) for n in dutCntDict["Failed"]] ])
     metaDataList.append(["DUTs Superseded: ", *[str(n) for n in dutCntDict["Superseded"]] ])
     metaDataList.append(["DUTs Unknown: ", *[str(n) for n in dutCntDict["Unknown"]] ])
+    # issue #210 — DUTs hidden by the result filter or the
+    # manual exclusion set (absent in the SQL baseline, which has no filter)
+    metaDataList.append(["DUTs Excluded: ", *[str(n) for n in dutCntDict.get("Excluded", [0] * len(dutCntDict["Total"]))] ])
     # MIR Record data
     for fn in mirFieldNames:
         value: tuple = info.pop(fn, ())

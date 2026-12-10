@@ -186,7 +186,7 @@ class Ui_MainWindow(object):
         sizePolicy.setVerticalStretch(10)
         sizePolicy.setHeightForWidth(self.site_head_selection.sizePolicy().hasHeightForWidth())
         self.site_head_selection.setSizePolicy(sizePolicy)
-        self.site_head_selection.setMaximumSize(QtCore.QSize(16777215, 81))
+        self.site_head_selection.setMaximumSize(QtCore.QSize(16777215, 110))
         self.site_head_selection.setTabShape(QtWidgets.QTabWidget.Triangular)
         self.site_head_selection.setObjectName("site_head_selection")
         self.site_selection_tab = QtWidgets.QWidget()
@@ -287,6 +287,83 @@ class Ui_MainWindow(object):
         self.verticalLayout_header.addItem(spacerItem3)
         self.horizontalLayout_head_sel.addLayout(self.verticalLayout_header)
         self.site_head_selection.addTab(self.head_selection_tab, "")
+        self.dut_selection_tab = QtWidgets.QWidget()
+        self.dut_selection_tab.setObjectName("dut_selection_tab")
+        self.horizontalLayout_dut_sel = QtWidgets.QHBoxLayout(self.dut_selection_tab)
+        self.horizontalLayout_dut_sel.setContentsMargins(12, 12, 12, 12)
+        self.horizontalLayout_dut_sel.setSpacing(0)
+        self.horizontalLayout_dut_sel.setObjectName("horizontalLayout_dut_sel")
+        self.verticalLayout_dut = QtWidgets.QVBoxLayout()
+        self.verticalLayout_dut.setContentsMargins(0, 0, 0, 0)
+        self.verticalLayout_dut.setSpacing(0)
+        self.verticalLayout_dut.setObjectName("verticalLayout_dut")
+        self.horizontalLayout_dut_hspacer = QtWidgets.QHBoxLayout()
+        self.horizontalLayout_dut_hspacer.setObjectName("horizontalLayout_dut_hspacer")
+        self.gridLayout_dut_select = QtWidgets.QGridLayout()
+        self.gridLayout_dut_select.setSizeConstraint(QtWidgets.QLayout.SetFixedSize)
+        self.gridLayout_dut_select.setContentsMargins(0, 0, 0, 0)
+        self.gridLayout_dut_select.setSpacing(10)
+        self.gridLayout_dut_select.setObjectName("gridLayout_dut_select")
+        self.supersedeDefault_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeDefault_rb.setChecked(True)
+        self.supersedeDefault_rb.setObjectName("supersedeDefault_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeDefault_rb, 0, 0, 1, 1)
+        self.supersedeLatest_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeLatest_rb.setChecked(False)
+        self.supersedeLatest_rb.setObjectName("supersedeLatest_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeLatest_rb, 0, 1, 1, 1)
+        self.supersedeKeepAll_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.supersedeKeepAll_rb.setChecked(False)
+        self.supersedeKeepAll_rb.setObjectName("supersedeKeepAll_rb")
+        self.gridLayout_dut_select.addWidget(self.supersedeKeepAll_rb, 0, 2, 1, 1)
+        self.matchWaferXY_cb = QtWidgets.QCheckBox(self.dut_selection_tab)
+        self.matchWaferXY_cb.setChecked(False)
+        self.matchWaferXY_cb.setEnabled(False)
+        self.matchWaferXY_cb.setAttribute(QtCore.Qt.WA_AlwaysShowToolTips, True)
+        self.matchWaferXY_cb.setObjectName("matchWaferXY_cb")
+        self.gridLayout_dut_select.addWidget(self.matchWaferXY_cb, 1, 0, 1, 3)
+        # manual DUT exclusion badge + reset (issue #210), shown only when
+        # at least one DUT was excluded via the context menus
+        self.excludedDuts_lbl = QtWidgets.QLabel(self.dut_selection_tab)
+        self.excludedDuts_lbl.setObjectName("excludedDuts_lbl")
+        self.excludedDuts_lbl.setVisible(False)
+        self.gridLayout_dut_select.addWidget(self.excludedDuts_lbl, 1, 3, 1, 1)
+        self.excludedReset_btn = QtWidgets.QPushButton(self.dut_selection_tab)
+        self.excludedReset_btn.setObjectName("excludedReset_btn")
+        self.excludedReset_btn.setVisible(False)
+        self.gridLayout_dut_select.addWidget(self.excludedReset_btn, 1, 4, 1, 1)
+        # result filter row (issue #210): Pass / Fail / Exclude Aborted
+        self.resultAll_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultAll_rb.setObjectName("resultAll_rb")
+        self.resultPass_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultPass_rb.setObjectName("resultPass_rb")
+        self.resultFail_rb = QtWidgets.QRadioButton(self.dut_selection_tab)
+        self.resultFail_rb.setObjectName("resultFail_rb")
+        # explicit button group, assigned BEFORE any setChecked() so the
+        # result radios keep their own exclusivity instead of joining the
+        # supersede trio's same-parent auto-exclusive group
+        self.resultModeGroup = QtWidgets.QButtonGroup(self.dut_selection_tab)
+        self.resultModeGroup.setObjectName("resultModeGroup")
+        self.resultModeGroup.addButton(self.resultAll_rb)
+        self.resultModeGroup.addButton(self.resultPass_rb)
+        self.resultModeGroup.addButton(self.resultFail_rb)
+        self.resultAll_rb.setChecked(True)
+        self.gridLayout_dut_select.addWidget(self.resultAll_rb, 2, 0, 1, 1)
+        self.gridLayout_dut_select.addWidget(self.resultPass_rb, 2, 1, 1, 1)
+        self.gridLayout_dut_select.addWidget(self.resultFail_rb, 2, 2, 1, 1)
+        self.excludeAborted_cb = QtWidgets.QCheckBox(self.dut_selection_tab)
+        self.excludeAborted_cb.setChecked(False)
+        self.excludeAborted_cb.setAttribute(QtCore.Qt.WA_AlwaysShowToolTips, True)
+        self.excludeAborted_cb.setObjectName("excludeAborted_cb")
+        self.gridLayout_dut_select.addWidget(self.excludeAborted_cb, 2, 3, 1, 1)
+        self.horizontalLayout_dut_hspacer.addLayout(self.gridLayout_dut_select)
+        spacerItem_dut_h = QtWidgets.QSpacerItem(30, 20, QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum)
+        self.horizontalLayout_dut_hspacer.addItem(spacerItem_dut_h)
+        self.verticalLayout_dut.addLayout(self.horizontalLayout_dut_hspacer)
+        spacerItem_dut_v = QtWidgets.QSpacerItem(20, 0, QtWidgets.QSizePolicy.Minimum, QtWidgets.QSizePolicy.Expanding)
+        self.verticalLayout_dut.addItem(spacerItem_dut_v)
+        self.horizontalLayout_dut_sel.addLayout(self.verticalLayout_dut)
+        self.site_head_selection.addTab(self.dut_selection_tab, "")
         self.Tab_Table_splitter = QtWidgets.QSplitter(self.LR_splitter)
         sizePolicy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Expanding)
         sizePolicy.setHorizontalStretch(3)
@@ -628,6 +705,8 @@ class Ui_MainWindow(object):
         self.actionFailMarker.setObjectName("actionFailMarker")
         self.actionReadDutData_DS = QtWidgets.QAction(MainWindow)
         self.actionReadDutData_DS.setObjectName("actionReadDutData_DS")
+        self.actionExcludeDut_DS = QtWidgets.QAction(MainWindow)
+        self.actionExcludeDut_DS.setObjectName("actionExcludeDut_DS")
         self.actionReadDutData_TS = QtWidgets.QAction(MainWindow)
         self.actionReadDutData_TS.setObjectName("actionReadDutData_TS")
         self.actionLoad_Session = QtWidgets.QAction(MainWindow)
@@ -668,6 +747,94 @@ class Ui_MainWindow(object):
         self.cancelAll.setText(_translate("MainWindow", "✕ All"))
         self.site_head_selection.setTabText(self.site_head_selection.indexOf(self.site_selection_tab), _translate("MainWindow", "Site Selection"))
         self.site_head_selection.setTabText(self.site_head_selection.indexOf(self.head_selection_tab), _translate("MainWindow", "Test Head Selection"))
+        dut_tab_idx = self.site_head_selection.indexOf(self.dut_selection_tab)
+        self.site_head_selection.setTabText(dut_tab_idx, _translate("MainWindow", "DUT Selection"))
+        self.site_head_selection.setTabToolTip(
+            dut_tab_idx,
+            _translate(
+                "MainWindow",
+                "Control how repeated DUT measurements (retests / R&R runs) are selected across opened or merged files",
+            ),
+        )
+        self.supersedeDefault_rb.setText(_translate("MainWindow", "Default"))
+        self.supersedeDefault_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Standard STDF behavior: only supersede repeated runs flagged by PRR.PART_FLG within a single file.\n"
+                "All occurrences across multiple files remain visible.",
+            )
+        )
+        self.supersedeLatest_rb.setText(_translate("MainWindow", "Latest Only"))
+        self.supersedeLatest_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only the latest measurement per (WAFER_ID, PART_ID) across opened or merged files.\n"
+                "• Merged files: last occurrence in merge order wins.\n"
+                "• Opened files: latest timestamp (FINISH_T / START_T) wins.\n"
+                "• Different wafers keep their own DUTs; no-wafer files match by PART_ID.",
+            )
+        )
+        self.supersedeKeepAll_rb.setText(_translate("MainWindow", "Keep All (R&R)"))
+        self.supersedeKeepAll_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Repeatability & Reproducibility (R&R / GRR) mode: keep every test run of the same PART_ID,\n"
+                "ignoring single-file STDF supersede flags and showing each run's original Pass/Fail status.",
+            )
+        )
+        self.matchWaferXY_cb.setText(_translate("MainWindow", "Match wafer dies by (X, Y)"))
+        self.matchWaferXY_cb.setToolTip(
+            _translate(
+                "MainWindow",
+                "In Latest Only mode, match wafer dies by (WAFER_ID, X, Y) instead of (WAFER_ID, PART_ID).\n"
+                "Use this for partial wafer retests where the prober resets PART_ID numbering or leaves PART_ID blank.\n"
+                "Non-wafer DUTs without (X, Y) coordinates still match by PART_ID.",
+            )
+        )
+        self.excludedDuts_lbl.setText(_translate("MainWindow", "Excluded: 0"))
+        self.excludedReset_btn.setText(_translate("MainWindow", "Reset"))
+        self.excludedReset_btn.setToolTip(
+            _translate(
+                "MainWindow",
+                "Clear the manual DUT exclusion set and restore every hidden DUT in all views.\n"
+                "Excluded DUTs were removed with the \"Exclude selected DUT(s)\" context menu\n"
+                "of the DUT Summary table, Trend / Histogram charts or Wafer Map dies.",
+            )
+        )
+        self.resultAll_rb.setText(_translate("MainWindow", "All"))
+        self.resultAll_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Show every DUT regardless of its Pass/Fail result (default behavior).",
+            )
+        )
+        self.resultPass_rb.setText(_translate("MainWindow", "Pass Only"))
+        self.resultPass_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only DUTs that passed all tests.\n"
+                "Prevents catastrophic open/short fails from stretching the Trend / Histogram\n"
+                "Y-axis ranges and from skewing Cpk, St. Dev. and capability statistics.",
+            )
+        )
+        self.resultFail_rb.setText(_translate("MainWindow", "Fail Only"))
+        self.resultFail_rb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Keep only DUTs that failed all tests.\n"
+                "Isolates the failing population for bin / die-coordinate analysis.",
+            )
+        )
+        self.excludeAborted_cb.setText(_translate("MainWindow", "Exclude Aborted"))
+        self.excludeAborted_cb.setToolTip(
+            _translate(
+                "MainWindow",
+                "Hide incomplete runs from every view: DUTs flagged with an abnormal end of testing\n"
+                "(PRR.PART_FLG bit 2) and DUTs with an Unknown / invalid pass-fail flag.\n"
+                "Purely client-side — no data is lost, uncheck to restore them.",
+            )
+        )
+        self.actionExcludeDut_DS.setText(_translate("MainWindow", "Exclude selected DUT(s)"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.fileInfoPage), _translate("MainWindow", "File Info"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.dutInfoPage), _translate("MainWindow", "DUT Summary"))
         self.infoBox.setItemText(self.infoBox.indexOf(self.rawDataPage), _translate("MainWindow", "Test Summary"))
