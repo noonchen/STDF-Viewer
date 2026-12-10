@@ -53,7 +53,9 @@ class TestSitePageScrollArea:
     def test_selection_row_wrapped_in_scroll_area(self, exporter):
         ui = exporter.exportUI
         assert isinstance(ui.siteScrollArea, QtWidgets.QScrollArea)
-        assert ui.siteScrollArea.widgetResizable() is True
+        # not widget-resizable: the scroll area must never resize (and
+        # squeeze) the contents, it scrolls instead
+        assert ui.siteScrollArea.widgetResizable() is False
         # the three group boxes now live inside the scroll contents
         for group in (ui.file_selection, ui.head_selection, ui.site_selection):
             assert group.parent() is ui.siteScrollContents
@@ -118,6 +120,46 @@ class TestScreenBoundedDialog:
         scroll = exporter.exportUI.siteScrollArea
         assert contents.height() > scroll.viewport().height()
         assert scroll.verticalScrollBar().isVisible()
+
+
+class TestLabelsNeverCompressed:
+    """Regression for the squeeze reported after the first fix wave: the
+    group boxes were laid out below their natural size (checkbox labels
+    clipped to zero width) instead of getting a horizontal scrollbar."""
+
+    def _show_site_page(self, qapp, exporter):
+        _refresh(exporter, num_files=17)
+        exporter.exportUI.stackedWidget.setCurrentIndex(2)
+        exporter.resize(exporter.sizeHint().boundedTo(exporter.maximumSize()))
+        exporter.show()
+        qapp.processEvents()
+
+    def test_narrow_page_scrolls_instead_of_clipping_labels(self, qapp, exporter):
+        self._show_site_page(qapp, exporter)
+        scroll = exporter.exportUI.siteScrollArea
+        contents = exporter.exportUI.siteScrollContents
+        grid = exporter.exportUI.gridLayout_file
+        # every checkbox keeps at least its natural (labelled) width
+        for idx in range(grid.count()):
+            cb = grid.itemAt(idx).widget()
+            assert cb.width() >= cb.sizeHint().width() - 2
+        # any content bigger than the page must surface as a scrollbar
+        if contents.width() > scroll.viewport().width():
+            assert scroll.horizontalScrollBar().isVisible()
+        if contents.height() > scroll.viewport().height():
+            assert scroll.verticalScrollBar().isVisible()
+
+    def test_contents_sized_to_natural_grid_size(self, exporter):
+        _refresh(exporter, num_files=17)
+        contents = exporter.exportUI.siteScrollContents
+        hint = exporter.exportUI.horizontalLayout_HSselection.sizeHint()
+        assert contents.width() == hint.width()
+        assert contents.height() == hint.height()
+        # activate the (hidden) layout so the group boxes get their geometry
+        exporter.exportUI.horizontalLayout_HSselection.activate()
+        # the file group is at its full natural width (8 columns)
+        assert exporter.exportUI.file_selection.width() == \
+            exporter.exportUI.file_selection.sizeHint().width()
 
 
 class TestCleanupStillWorks:
