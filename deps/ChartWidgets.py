@@ -34,6 +34,20 @@ from pyqtgraph.icons import getGraphIcon
 from pyqtgraph.Point import Point
 from pyqtgraph.graphicsItems.ScatterPlotItem import drawSymbol
 import deps.SharedSrc as ss
+from deps.temperature import (  # issue #212 — shared grammar
+    format_temperature_group,
+    temperature_sort_key,
+)
+
+
+def _panelSortKey(key):
+    """Sort chart panel keys: legacy int fid keys sort by fid; issue #212
+    (fid, temp) tuple keys sort file-major with temperatures ascending and
+    the unresolved `T?` group (None) last."""
+    if isinstance(key, tuple):
+        fid, temp = key
+        return (fid, temperature_sort_key(temp))
+    return (key, (0,))
 
 pg.setConfigOptions(foreground='k', background='w', antialias=False)
 
@@ -441,8 +455,8 @@ class TrendViewBox(StdfViewrViewBox):
     '''
     def __init__(self, *args, **kargs):
         super().__init__(*args, **kargs)
-        # add scatter item for displaying 
-        # highlighted and selected point in pick mode
+        # add scatter item for displaying
+        # highlighted and selected points in pick mode
         self.hlpoints = pg.ScatterPlotItem(brush="#111111", size=10, name="_highlight")
         self.slpoints = pg.ScatterPlotItem(brush="#CC0000", size=10, name="_selection")
         # set z value for them stay at the top
@@ -450,6 +464,15 @@ class TrendViewBox(StdfViewrViewBox):
         self.slpoints.setZValue(999)
         self.addItem(self.hlpoints)
         self.addItem(self.slpoints)
+        # issue #212: rank -> REAL DUTIndex map of this panel,
+        # set at draw time ONLY in temperature-split mode (None = legacy
+        # panels where the x coordinate IS the DUTIndex)
+        self.dutIndexMap: dict | None = None
+
+    def setDutIndexMap(self, dut_index_map: dict | None):
+        """Install the panel's rank -> real DUTIndex translation (issue #212
+        split mode); `None` restores the legacy identity behavior."""
+        self.dutIndexMap = dut_index_map
     
     def _getSelectedPoints(self, coordBox: QRectF) -> set:
         pointSet = set()
@@ -517,7 +540,14 @@ class TrendViewBox(StdfViewrViewBox):
         # remove duplicates
         # array is float type, must convert to int
         # otherwise will cause crash in `TestDataTable`
-        _ = [dataSet.add((self.fileID, int(i))) for i in dutIndexArray]
+        for i in dutIndexArray:
+            # issue #212 split mode: the x coordinate is the panel rank —
+            # translate it back to the REAL DUTIndex before reporting
+            if self.dutIndexMap is not None:
+                i = self.dutIndexMap.get(int(i), None)
+                if i is None:
+                    continue
+            dataSet.add((self.fileID, int(i)))
         return list(dataSet)
 
 
@@ -779,12 +809,18 @@ class TrendChart(GraphicViewWithMenu):
         self.y_max = np.nan
         self.validData = False
         self.fileNames = []
-        
+
     def setFileNames(self, names: list):
         self.fileNames = names
-    
-    def addFileLabel(self, parent, fid: int):
-        file_text = ClickableText(f"File {fid}", size="15pt", color="#000000", justify="right")
+
+    def addFileLabel(self, parent, fid: int, temp=None):
+        """Panel label: `File {fid}`, or `File {fid} - T{n}°C` on a
+        temperature-split panel (issue #212; the unresolved `T?` group
+        keeps the plain `File {fid}` label, per the spec)."""
+        # `temp=None` covers BOTH the legacy whole-file panel and the
+        # split `T?` group — both label as plain `File {fid}`
+        label = f"File {fid}" if temp is None else f"File {fid} - {format_temperature_group(temp)}"
+        file_text = ClickableText(label, size="15pt", color="#000000", justify="right")
         file_text.setSecondText(self.fileNames[fid] if fid < len(self.fileNames) else "")
         file_text.setParentItem(parent)
         file_text.anchor(itemPos=(1, 1), parentPos=(1, 1), offset=(-10, -10))
@@ -836,16 +872,23 @@ class TrendChart(GraphicViewWithMenu):
         settings = ss.getSetting()
         # only files that carry the test and have data get a plot, so the
         # remaining plots stay adjacent when files are filtered out by the
-        # file selection
-        plottedFids = [fid for fid in sorted(self.testInfo.keys())
-                       if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
+        # file selection. Issue #30: keys are (fid, temp) tuples in
+        # temperature-split mode — a flat sequence of (file, temp) panels,
+        # file-major with temperatures ascending and `T?` last
+        plottedPanels = [
+            key for key in sorted(self.testInfo.keys(), key=_panelSortKey)
+            if len(self.testData.get(key, {})) > 0 and len(self.testInfo[key]) > 0
+        ]
         # add title
         self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
-                                 rowspan=1, colspan=max(len(plottedFids), 1),
+                                 rowspan=1, colspan=max(len(plottedPanels), 1),
                                  size="20pt")
-        # create same number of viewboxes as file counts
-        for col, fid in enumerate(plottedFids):
+        # create same number of viewboxes as panels
+        for col, panel_key in enumerate(plottedPanels):
             isFirstPlot = len(self.view_list) == 0
+            isSplit = isinstance(panel_key, tuple)
+            fid = panel_key[0] if isSplit else panel_key
+            temp = panel_key[1] if isSplit else None
             view = TrendViewBox()
             view.setFileID(fid)
             # plotitem setup
@@ -853,21 +896,25 @@ class TrendChart(GraphicViewWithMenu):
             pitem.addLegend((0, 1), labelTextSize="12pt")
             # iterate site data and draw in a same plot item
             # if mean and median is enabled, draw them as well
-            sitesData = self.testData[fid]
-            infoDict = self.testInfo[fid]
+            sitesData = self.testData[panel_key]
+            infoDict = self.testInfo[panel_key]
             if len(sitesData) == 0 or len(infoDict) == 0:
-                # skip this file if: 
+                # skip this file if:
                 #  - test is not in this file (empty sitesData)
                 #  - no data found in selected sites (test value is empty array)
                 # to ensure the following operation is on valid data
                 continue
             x_min_list = []
             x_max_list = []
+            panel_dut_map: dict = {}
             for site, data_per_site in sitesData.items():
-                x = data_per_site["dutList"]
+                # issue #212 split mode: the panel x axis is the re-ranked
+                # sequential 0..N-1 (`rankList`, keyed by DUTIndex); the
+                # REAL DUT indices stay in `dutList` for tooltips/selection
+                x = data_per_site["rankList"] if "rankList" in data_per_site else data_per_site["dutList"]
                 y = data_per_site["dataList"]
                 if len(x) == 0 or len(y) == 0:
-                    # skip this site that contains 
+                    # skip this site that contains
                     # no data
                     continue
                 x_min_list.append(np.nanmin(x))
@@ -878,12 +925,23 @@ class TrendChart(GraphicViewWithMenu):
                 siteColor = settings.color.site_colors[site]
                 # test value
                 site_info = "All Site" if site == -1 else f"Site {site}"
-                pdi = pg.PlotDataItem(x=x, y=y, pen=None, 
-                                      symbol=fsymbol, symbolPen="k", 
-                                      symbolSize=8, symbolBrush=siteColor, 
+                if "rankList" in data_per_site:
+                    # split mode: hover translates rank -> real DUTIndex
+                    panel_dut_map.update(
+                        {int(r): int(d) for r, d in zip(data_per_site["rankList"], data_per_site["dutList"])}
+                    )
+                    tip_func = (
+                        lambda x, y, m={int(r): int(d) for r, d in zip(data_per_site["rankList"], data_per_site["dutList"])}, s=site_info:
+                        f"{s}\nDUTIndex: {m.get(int(x), x)}\nValue: {y:.3g}"
+                    )
+                else:
+                    tip_func = f"{site_info}\nDUTIndex: {{x:.0f}}\nValue: {{y:.3g}}".format
+                pdi = pg.PlotDataItem(x=x, y=y, pen=None,
+                                      symbol=fsymbol, symbolPen="k",
+                                      symbolSize=8, symbolBrush=siteColor,
                                       name=f"{site_info}")
-                pdi.scatter.opts.update(hoverable=True, 
-                                        tip=f"{site_info}\nDUTIndex: {{x:.0f}}\nValue: {{y:.3g}}".format,
+                pdi.scatter.opts.update(hoverable=True,
+                                        tip=tip_func,
                                         hoverSymbol="+",
                                         hoverSize=12,
                                         hoverPen=pg.mkPen("#ff0000", width=1))
@@ -899,19 +957,22 @@ class TrendChart(GraphicViewWithMenu):
                     pitem.addLine(y=median, pen=self.medianPen, name=f"Median_site{site}", label="x̃ = {value:0.3f}",
                                   labelOpts={"position":0.7, "color": self.medianPen.color(), "movable": True})
                 # dynamic limits
-                for (dylims, name, pen, enabled) in [(dyL, f"Dynamic LLimit {site}", self.lolimitPen, settings.trend.show_lolim), 
+                for (dylims, name, pen, enabled) in [(dyL, f"Dynamic LLimit {site}", self.lolimitPen, settings.trend.show_lolim),
                                                     (dyH, f"Dynamic HLimit {site}", self.hilimitPen, settings.trend.show_hilim)]:
                     if enabled and len(dylims) > 0:
                         pitem.addItem(pg.PlotDataItem(x=x, y=dylims, pen=pen, name=name, color=pen.color()))
+            # issue #212: the panel's rank -> real DUTIndex translation for
+            # rubber-band pick-mode selection (None = legacy identity)
+            view.setDutIndexMap(panel_dut_map or None)
             # add test limits and specs
             self.addLimitsToPlot(infoDict, pitem)
             # labels and file id
             unit = infoDict["Unit"]
             pitem.getAxis("left").setLabel(f"Test Value" + f" ({unit})" if unit else "")
-            pitem.getAxis("bottom").setLabel(f"DUTIndex")
-            if len(plottedFids) > 1:
-                # only add if there are multiple files
-                self.addFileLabel(view, fid)
+            pitem.getAxis("bottom").setLabel("DUT Order" if isSplit else "DUTIndex")
+            if len(plottedPanels) > 1:
+                # only add if there are multiple files / panels
+                self.addFileLabel(view, fid, temp)
             pitem.setClipToView(True)
             # set range and limits
             x_min, x_max = getAxisRange(x_min_list, x_max_list, 0.02)
@@ -1017,16 +1078,22 @@ class HistoChart(TrendChart):
 
         # only files that carry the test and have data get a plot, so the
         # remaining plots stay adjacent when files are filtered out by the
-        # file selection
-        plottedFids = [fid for fid in sorted(self.testInfo.keys())
-                       if len(self.testData.get(fid, {})) > 0 and len(self.testInfo[fid]) > 0]
+        # file selection. Issue #30: keys are (fid, temp) tuples in
+        # temperature-split mode — a flat sequence of (file, temp) panels
+        plottedPanels = [
+            key for key in sorted(self.testInfo.keys(), key=_panelSortKey)
+            if len(self.testData.get(key, {})) > 0 and len(self.testInfo[key]) > 0
+        ]
         # add title
         self.plotlayout.addLabel(f"{self.test_num} {self.test_name}", row=0, col=0, 
-                                 rowspan=1, colspan=1 if isVertical else max(len(plottedFids), 1),
+                                 rowspan=1, colspan=1 if isVertical else max(len(plottedPanels), 1),
                                  size="20pt")
-        # create same number of viewboxes as file counts
-        for index, fid in enumerate(plottedFids):
+        # create same number of viewboxes as panels
+        for index, panel_key in enumerate(plottedPanels):
             isFirstPlot = len(self.view_list) == 0
+            isSplit = isinstance(panel_key, tuple)
+            fid = panel_key[0] if isSplit else panel_key
+            temp = panel_key[1] if isSplit else None
             view = SVBarViewBox()
             view.setFileID(fid)
             # plotitem setup
@@ -1034,8 +1101,8 @@ class HistoChart(TrendChart):
             pitem.addLegend((0, 1), labelTextSize="12pt")
             # iterate site data and draw in a same plot item
             # if mean and median is enabled, draw them as well
-            sitesData = self.testData[fid]
-            infoDict = self.testInfo[fid]
+            sitesData = self.testData[panel_key]
+            infoDict = self.testInfo[panel_key]
             if len(sitesData) == 0 or len(infoDict) == 0:
                 # skip this file if: 
                 #  - test is not in this file (empty sitesData)
@@ -1116,9 +1183,9 @@ class HistoChart(TrendChart):
             # add test limits and specs
             self.addLimitsToPlot(infoDict, pitem, isVertical)
             
-            if len(plottedFids) > 1:
-                # only add if there are multiple files
-                self.addFileLabel(view, fid)
+            if len(plottedPanels) > 1:
+                # only add if there are multiple files / panels
+                self.addFileLabel(view, fid, temp)
             # set min range to avoid zoom too much
             minZoomRange = 4 * min(bin_width_list)
             if isVertical:
