@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta, timezone
 from enum import StrEnum
 from typing import Any
@@ -78,6 +78,7 @@ class DutRecord:
     stdf_superseded: bool
     raw_status: str = "Unknown"  # "Pass" | "Failed" | "Unknown" (decoded from PRR.PART_FLG)
     aborted: bool = False  # PRR.PART_FLG bit 2: abnormal end of testing
+    temperature: float | None = None  # resolved °C (#212): Part-ID tag wins, file TST_TEMP fallback
 
 
 def normalize_stdf_timestamp(value: str | None) -> str:
@@ -299,12 +300,25 @@ def build_dut_records(
     full_dut_info: Mapping[int, Mapping[int, Sequence[Any]]],
     wafer_index_map: Mapping[tuple[int, int], int] | None = None,
     wafer_info_dict: Mapping[tuple[int, int], Mapping[str, Any]] | None = None,
+    file_temperatures: Mapping[int, float | None] | None = None,
+    part_id_pattern: "re.Pattern | None" = None,
 ) -> dict[int, list[DutRecord]]:
-    """Convert `{fid: {dutIndex: full_info_seq}}` into sorted `{fid: [DutRecord]}`."""
+    """Convert `{fid: {dutIndex: full_info_seq}}` into sorted `{fid: [DutRecord]}`.
+
+    Issue #30: `file_temperatures` maps fid -> the file's recorded MIR
+    `TST_TEMP` (the untagged fallback) and `part_id_pattern` optionally
+    replaces the built-in Part-ID grammar (custom setting); every record
+    resolves its `temperature` once here, so the Latest Only keys, the
+    temperature groups and the temperature filter all read the SAME value.
+    """
+    from deps.temperature import resolve_dut_temperature  # lazy: keeps this module import-light
+
     unique_by_wid, single_by_fid = _unique_wafer_index_lookup(wafer_info_dict)
+    temps = file_temperatures or {}
     records_by_fid: dict[int, list[DutRecord]] = {}
     for fid, dut_map in full_dut_info.items():
         fid_int = int(fid)
+        file_temp = temps.get(fid_int)
         records: list[DutRecord] = []
         for dut_index in sorted(dut_map):
             info = dut_map[dut_index]
@@ -318,17 +332,32 @@ def build_dut_records(
                     widx = unique_by_wid.get((fid_int, str(raw_wid)))
                 if widx is None and len(info) > 9 and info[9] is not None:
                     widx = single_by_fid.get(fid_int)
-            records.append(parse_dut_record(fid_int, dut_int, info, wafer_index=widx))
+            rec = parse_dut_record(fid_int, dut_int, info, wafer_index=widx)
+            # issue #212: one resolver for the whole app — Part-ID tag wins,
+            # the file's recorded TST_TEMP covers untagged IDs
+            records.append(
+                replace(
+                    rec,
+                    temperature=resolve_dut_temperature(rec.part_id, file_temp, part_id_pattern),
+                )
+            )
         records_by_fid[fid_int] = records
     return records_by_fid
 
 
 def _match_key(rec: DutRecord, match_wafer_xy: bool) -> tuple[Any, ...] | None:
+    """The Latest Only supersede key, temperature-scoped (#212): the
+    resolved temperature is PREPENDED so a run at one temperature never
+    supersedes the same device/die tested at another. Keys keep the RAW
+    `PART_ID` (no `part_id_base` normalization — `SN001_T25C` and
+    `SN001_T25.0C` keep superseding each other exactly as before, and
+    single-temperature sessions behave byte-identically: every record
+    carries the same temp value, which cannot split or merge buckets)."""
     wafer_key = rec.wafer_id or ""
     if match_wafer_xy and rec.x is not None and rec.y is not None:
-        return ("xy", wafer_key, rec.x, rec.y)
+        return ("xy", rec.temperature, wafer_key, rec.x, rec.y)
     if rec.part_id:
-        return ("pid", wafer_key, rec.part_id)
+        return ("pid", rec.temperature, wafer_key, rec.part_id)
     return None
 
 
@@ -406,6 +435,29 @@ def compute_result_exclusions(
             if mode == ResultMode.PASS_ONLY and status != "Pass":
                 excluded.setdefault(fid, set()).add(rec.dut_index)
             elif mode == ResultMode.FAIL_ONLY and status != "Failed":
+                excluded.setdefault(fid, set()).add(rec.dut_index)
+    return excluded
+
+
+def compute_temperature_exclusions(
+    records_by_fid: Mapping[int, Sequence[DutRecord]],
+    selected_fids: Iterable[int],
+    checked_temps: Iterable[float | None],
+) -> dict[int, set[int]]:
+    """Return `{fid: {excluded_dut_index}}` for the temperature filter (#212).
+
+    `checked_temps` lists every CHECKED temperature group (the unresolved
+    group participates as ``None``); every DUT whose resolved temperature
+    is absent from that set is excluded. Records with ``temperature=None``
+    count as the ``None`` group — so a session with no resolvable
+    temperatures at all behaves exactly like today when `checked_temps`
+    contains ``None`` (its single group).
+    """
+    checked = set(checked_temps)
+    excluded: dict[int, set[int]] = {}
+    for fid in set(selected_fids):
+        for rec in records_by_fid.get(fid, ()):
+            if rec.temperature not in checked:
                 excluded.setdefault(fid, set()).add(rec.dut_index)
     return excluded
 
