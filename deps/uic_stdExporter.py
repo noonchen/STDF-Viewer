@@ -783,12 +783,30 @@ class progressDisplayer(QtWidgets.QDialog):
         
 
 
+def refreshLayoutHints(widget: QtWidgets.QWidget):
+    '''
+    Make every layout below widget recompute its size hints. A widget that is
+    not on screen keeps stale layout caches at each nesting level (grid, group
+    box, row) after its children change — checkboxes added, font changed.
+    '''
+    for child in widget.findChildren(QtWidgets.QWidget):
+        child.updateGeometry()
+    for layout in widget.findChildren(QtWidgets.QLayout):
+        layout.invalidate()
+
+
 class stdfExporter(QtWidgets.QDialog):
+    # file checkboxes per row: same layout as the main window's File
+    # Selection (MyWindow.CHECKBOX_PER_ROW)
+    FILE_CB_PER_ROW = 4
     
     def __init__(self, parent = None):
         super().__init__(parent)
         self.exportUI = Ui_exportUI()
         self.exportUI.setupUi(self)
+        # keep the whole dialog within the screen no matter how many files are
+        # loaded, so the Previous/Next buttons always stay reachable (issue #202)
+        self.applyScreenBounds()
         self.mainUI = parent
         self.translatorUI = QTranslator(self)
         self.translatorCode = QTranslator(self)
@@ -832,6 +850,74 @@ class stdfExporter(QtWidgets.QDialog):
         self.exportUI.Correlation_cb.setHidden(True)
         
                 
+    def applyScreenBounds(self):
+        '''
+        Cap the dialog to the available screen geometry, so it can never grow
+        taller/wider than the screen no matter how many files are loaded —
+        the File/Head/Site page scrolls inside itself instead (issue #202).
+        '''
+        screen = self.screen()
+        if screen is None:
+            screen = QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.setMaximumSize(max(avail.width() - 40, 400), max(avail.height() - 40, 300))
+
+
+    def showEvent(self, event):
+        # re-apply the screen bounds in case the dialog is shown on another
+        # screen than the one it was created on
+        self.applyScreenBounds()
+        super().showEvent(event)
+
+
+    def fitSitePageContents(self):
+        '''
+        Size the File/Head/Site page's scroll contents to the natural size of
+        its three group boxes. The page scroll area (not widget-resizable)
+        then scrolls whenever the page is smaller, instead of squeezing the
+        checkbox labels (issue #202).
+        '''
+        ui = self.exportUI
+        # the natural sizes just changed (checkboxes, font): see refreshLayoutHints
+        refreshLayoutHints(ui.siteScrollContents)
+        ui.siteScrollContents.resize(ui.horizontalLayout_HSselection.sizeHint())
+
+
+    def fitToContent(self):
+        '''
+        Resize the dialog to its content — including the File/Head/Site page's
+        natural grid size — within the screen cap set by applyScreenBounds(),
+        so the grids show without scrollbars when they can, and scroll instead
+        of clipping anything when they can't (issue #202).
+        '''
+        self.ensurePolished()
+        # the room around the pages and the other pages are measured below:
+        # their size hints must be up to date too (e.g. after a font change)
+        refreshLayoutHints(self)
+        self.fitSitePageContents()
+        ui = self.exportUI
+        # the room around the pages: dialog margins + the button row
+        chrome = self.sizeHint() - ui.stackedWidget.sizeHint()
+        # the dialog's natural size for its other pages. The site page's
+        # scroll area reports a size hint of its own that depends on what it
+        # last displayed, so it takes no part in it.
+        others = (ui.contentPage, ui.testPage)
+        base = QtCore.QSize(max(page.sizeHint().width() for page in others),
+                            max(page.sizeHint().height() for page in others)) + chrome
+        # size showing the whole File/Head/Site grids
+        need = ui.siteScrollContents.size() + chrome
+        size = base.expandedTo(need).boundedTo(self.maximumSize())
+        # where the page must scroll, the scrollbar takes room from the other
+        # axis: make room for it so no second, pointless scrollbar appears
+        extent = self.style().pixelMetric(QtWidgets.QStyle.PM_ScrollBarExtent)
+        if size.height() < need.height():
+            size = size.expandedTo(QtCore.QSize(need.width() + extent, 0))
+        if size.width() < need.width():
+            size = size.expandedTo(QtCore.QSize(0, need.height() + extent))
+        self.resize(size.boundedTo(self.maximumSize()))
+
+
     def showUI(self):
         # used to determine the source of close event
         self.closeEventByThread = False
@@ -840,6 +926,9 @@ class stdfExporter(QtWidgets.QDialog):
         self.exportUI.previousBtn.setDisabled(True)
         self.previousPageIndex = 0
         self.changeBtnStyle()
+        # cap to the screen of the parent window, then fit inside that cap
+        self.applyScreenBounds()
+        self.fitToContent()
         self.exec_()
         
     
@@ -958,7 +1047,11 @@ class stdfExporter(QtWidgets.QDialog):
             fileCB.setText(f"File {fid}")
             # all file checkbox is checked by default
             fileCB.setChecked(True)
-            self.exportUI.gridLayout_file.addWidget(fileCB, fid, 0)
+            # several checkboxes per row, like the main window's File
+            # Selection, to slow down the vertical growth of the group (issue #202)
+            row = fid//self.FILE_CB_PER_ROW
+            col = fid%self.FILE_CB_PER_ROW
+            self.exportUI.gridLayout_file.addWidget(fileCB, row, col)
             self.file_cb_dict[fid] = fileCB
         
         for i, headNum in enumerate(heads):
@@ -978,6 +1071,7 @@ class stdfExporter(QtWidgets.QDialog):
             col = siteNum % 8
             self.exportUI.gridLayout_site.addWidget(siteCB, row, col)
             self.site_cb_dict[siteNum] = siteCB
+        self.fitSitePageContents()
     
     
     def toggleSite(self, on=True):
